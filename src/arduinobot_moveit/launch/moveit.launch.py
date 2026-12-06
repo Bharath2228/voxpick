@@ -36,7 +36,8 @@ def generate_launch_description():
         output="screen",
         parameters=[moveit_config.to_dict(),
                     {"use_sim_time": is_sim},
-                    {"publish_robot_description_semantic": True}],
+                    {"publish_robot_description_semantic": True},
+                    {"capabilities": "move_group/ExecuteTaskSolutionCapability"}],
         arguments=["--ros-args", "--log-level", "info"],
     )
 

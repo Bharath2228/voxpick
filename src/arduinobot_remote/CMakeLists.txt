@@ -12,6 +12,7 @@ find_package(rclcpp_action REQUIRED)
 find_package(rclcpp_components REQUIRED)
 find_package(arduinobot_msgs REQUIRED)
 find_package(moveit_ros_planning_interface REQUIRED)
+find_package(moveit_task_constructor_core REQUIRED)
 
 
 add_library(task_server SHARED src/task_server.cpp)
@@ -30,6 +31,18 @@ rclcpp_components_register_node(task_server
   PLUGIN "arduinobot_remote::TaskServer"
   EXECUTABLE task_server_node
 )
+
+add_executable(mtc_demo src/mtc_demo.cpp)
+ament_target_dependencies(mtc_demo
+  "rclcpp"
+  "moveit_task_constructor_core")
+
+
+  install(TARGETS
+  mtc_demo
+  DESTINATION lib/${PROJECT_NAME}
+)
+
 
 install(TARGETS
   task_server
