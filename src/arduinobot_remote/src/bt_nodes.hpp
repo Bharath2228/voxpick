@@ -1,4 +1,4 @@
-// Behavior Tree pieces shared by bt_pick_demo and bt_sort_demo
+// Behavior Tree pieces shared by bt_pick_demo and sort_server
 #pragma once
 
 #include <behaviortree_cpp/bt_factory.h>
@@ -22,7 +22,9 @@ T requireInput(const BT::TreeNode& tree_node, const std::string& port)
   return *value;
 }
 
-// Sends the pick to task_server and stays RUNNING until the result arrives
+// Sends the pick to task_server and stays RUNNING until the result arrives. Also SUCCESS,
+// with empty = true, if the arm made the pick but the gripper held nothing. If other blocks
+// are in the way it fails with blocked = true, and fails at once while blocked stays true.
 class PickAndPlace : public BT::StatefulActionNode
 {
 public:
@@ -37,11 +39,16 @@ public:
 
   static BT::PortsList providedPorts()
   {
-    return {BT::InputPort<std::string>("color"), BT::InputPort<geometry_msgs::msg::Point>("position")};
+    return {BT::InputPort<std::string>("color"), BT::InputPort<geometry_msgs::msg::Point>("position"),
+            BT::InputPort<bool>("allow_contact", false, "see ArduinobotTask"), BT::BidirectionalPort<bool>("blocked"),
+            BT::OutputPort<bool>("empty")};
   }
 
   BT::NodeStatus onStart() override
   {
+    if (getInput<bool>("blocked").value_or(false)) {
+      return BT::NodeStatus::FAILURE;
+    }
     const auto position = requireInput<geometry_msgs::msg::Point>(*this, "position");
 
     Task::Goal goal;
@@ -50,7 +57,10 @@ public:
     goal.target_y = {position.y};
     goal.target_z = {position.z};
     goal.target_color = {requireInput<std::string>(*this, "color")};
+    goal.allow_contact = getInput<bool>("allow_contact").value_or(false);
 
+    blocked_ = false;
+    empty_ = false;
     goal_handle_.reset();
     outcome_ = BT::NodeStatus::RUNNING;
 
@@ -64,7 +74,9 @@ public:
     };
     options.result_callback = [this](const GoalHandle::WrappedResult& result) {
       const bool ok = result.code == rclcpp_action::ResultCode::SUCCEEDED && result.result->success;
-      outcome_ = ok ? BT::NodeStatus::SUCCESS : BT::NodeStatus::FAILURE;
+      blocked_ = result.result->blocked;
+      empty_ = result.result->empty_gripper;
+      outcome_ = ok || empty_ ? BT::NodeStatus::SUCCESS : BT::NodeStatus::FAILURE;
     };
     client_->async_send_goal(goal, options);
     RCLCPP_INFO(node_->get_logger(), "PickAndPlace: goal sent -> RUNNING");
@@ -81,7 +93,11 @@ public:
       RCLCPP_INFO_THROTTLE(node_->get_logger(), *node_->get_clock(), 2000, "PickAndPlace: still RUNNING");
       return BT::NodeStatus::RUNNING;
     }
-    RCLCPP_INFO(node_->get_logger(), "PickAndPlace: finished -> %s", BT::toStr(outcome_).c_str());
+    RCLCPP_INFO(node_->get_logger(), "PickAndPlace: finished -> %s%s", BT::toStr(outcome_).c_str(),
+                blocked_ ? " (blocked)" : empty_ ? " (gripper empty)" : "");
+    // Trees that don't use these ports leave them unconnected
+    (void)setOutput("blocked", blocked_);
+    (void)setOutput("empty", empty_);
     return outcome_;
   }
 
@@ -99,4 +115,5 @@ private:
   rclcpp_action::Client<Task>::SharedPtr client_;
   GoalHandle::SharedPtr goal_handle_;
   BT::NodeStatus outcome_ = BT::NodeStatus::IDLE;
+  bool blocked_ = false, empty_ = false;
 };

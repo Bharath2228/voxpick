@@ -1,8 +1,8 @@
 // Sorts the table with a Behavior Tree and checks every pick with the camera.
 //
 // Offers the action "sort_table" (arduinobot_msgs/action/SortTable). command_interpreter
-// calls it for "sort" and "pick up the red one" (one block of one color). Canceling it halts the tree, which cancels the current
-// pick and stops the arm.
+// calls it for "sort" and "pick up the red one" (one block of one color). Canceling it halts
+// the tree, which cancels the current pick and stops the arm.
 
 #include <behaviortree_cpp/bt_factory.h>
 #include <geometry_msgs/msg/point.hpp>
@@ -35,14 +35,17 @@ static const char* kTreeXml = R"(
       <KeepRunningUntilFailure>
         <Sequence>
           <BelowLimit/>
-          <FindNextBlock only_color="{only_color}" skipped="{skipped}" color="{color}" position="{target}" others="{others}"/>
+          <FindNextBlock only_color="{only_color}" skipped="{skipped}" color="{color}" position="{target}" others="{others}"
+                         allow_contact="{allow_contact}" blocked="{blocked}"/>
           <Fallback>
             <RetryUntilSuccessful num_attempts="3">
               <Sequence>
-                <PickAndPlace color="{color}" position="{target}"/>
-                <CheckBlockGone color="{color}" others="{others}" position="{target}"/>
+                <PickAndPlace color="{color}" position="{target}" allow_contact="{allow_contact}"
+                              blocked="{blocked}" empty="{empty}"/>
+                <CheckBlockGone color="{color}" others="{others}" position="{target}" empty="{empty}"/>
               </Sequence>
             </RetryUntilSuccessful>
+            <LeaveForLater color="{color}" position="{target}" allow_contact="{allow_contact}" blocked="{blocked}"/>
             <SkipBlock color="{color}" position="{target}" skipped="{skipped}"/>
           </Fallback>
         </Sequence>
@@ -55,12 +58,18 @@ static const char* kTreeXml = R"(
 struct Block
 {
   std::string color;
-  Point position;
+  Point position;  // middle of its top face
 };
 using Blocks = std::vector<Block>;
 
 // Block centers are at least 0.10 m apart, so anything closer is the same block
 constexpr double kSameBlockRadius = 0.08;
+// Tops further apart than this belong to different blocks of a stack
+constexpr double kSameTopHeight = 0.03;
+// A missed block can be nudged, but not further than this
+constexpr double kMissRadius = 0.25;
+// Taking a block away can clear the way to blocks this close to it
+constexpr double kNeighborRadius = 0.35;
 // The table is judged by the last half second of camera pictures (about 5). A finished pick
 // ends with the arm rising above the bin, clear of the table, so there is no need to stop
 // and look.
@@ -75,13 +84,36 @@ double distance(const Point& a, const Point& b)
 
 bool isSame(const Block& a, const Block& b)
 {
-  return a.color == b.color && distance(a.position, b.position) < kSameBlockRadius;
+  return a.color == b.color && distance(a.position, b.position) < kSameBlockRadius &&
+         std::abs(a.position.z - b.position.z) < kSameTopHeight;
+}
+
+// The camera sees only the top block of a stack, so picking it reveals the one below
+bool wasBelow(const Point& block, const Point& picked)
+{
+  return distance(block, picked) < kSameBlockRadius && picked.z - block.z >= kSameTopHeight;
 }
 
 bool contains(const Blocks& blocks, const Block& block)
 {
   return std::any_of(blocks.begin(), blocks.end(), [&](const Block& b) { return isSame(b, block); });
 }
+
+// Blocks that other blocks were in the way of
+struct Waiting
+{
+  Blocks blocked;
+  Blocks hopeless;  // blocked even when touching blocks of the same height is allowed
+
+  void clearNear(const Point& picked)
+  {
+    for (Blocks* blocks : {&blocked, &hopeless}) {
+      blocks->erase(std::remove_if(blocks->begin(), blocks->end(),
+                                   [&](const Block& b) { return distance(b.position, picked) < kNeighborRadius; }),
+                    blocks->end());
+    }
+  }
+};
 
 // Holds what the camera has seen on the table very recently
 class Camera
@@ -154,14 +186,15 @@ private:
   std::deque<Sighting> sightings_;
 };
 
-// Chooses the block nearest to the gripper, so the arm makes the shortest swing. FAILURE
-// means only skipped blocks, or none, are left.
+// Chooses the block nearest to the gripper, so the arm makes the shortest swing. Blocks that
+// were blocked come last, and may then be touched. FAILURE means there is nothing left that
+// can be picked.
 class FindNextBlock : public BT::StatefulActionNode
 {
 public:
   FindNextBlock(const std::string& name, const BT::NodeConfig& config, rclcpp::Node::SharedPtr node,
-                std::shared_ptr<Camera> camera, std::shared_ptr<tf2_ros::Buffer> tf)
-    : StatefulActionNode(name, config), node_(node), camera_(camera), tf_(tf)
+                std::shared_ptr<Camera> camera, std::shared_ptr<tf2_ros::Buffer> tf, std::shared_ptr<Waiting> waiting)
+    : StatefulActionNode(name, config), node_(node), camera_(camera), tf_(tf), waiting_(waiting)
   {
   }
 
@@ -170,7 +203,8 @@ public:
     return {BT::InputPort<std::string>("only_color", "empty for all colors"), BT::InputPort<Blocks>("skipped"),
             BT::OutputPort<std::string>("color"),
             BT::OutputPort<Point>("position"),
-            BT::OutputPort<Blocks>("others", "blocks that should still be there after the pick")};
+            BT::OutputPort<Blocks>("others", "blocks that should still be there after the pick"),
+            BT::OutputPort<bool>("allow_contact"), BT::OutputPort<bool>("blocked")};
   }
 
   BT::NodeStatus onStart() override
@@ -190,12 +224,20 @@ public:
     gripper.y = transform.transform.translation.y;
 
     Blocks others = camera_->blocks();
-    auto next = others.end();
-    for (auto it = others.begin(); it != others.end(); ++it) {
-      if ((only_color.empty() || it->color == only_color) && !contains(skipped, *it) &&
-          (next == others.end() || distance(it->position, gripper) < distance(next->position, gripper))) {
-        next = it;
+    const auto nearest = [&](const auto& usable) {
+      auto best = others.end();
+      for (auto it = others.begin(); it != others.end(); ++it) {
+        if ((only_color.empty() || it->color == only_color) && !contains(skipped, *it) && usable(*it) &&
+            (best == others.end() || distance(it->position, gripper) < distance(best->position, gripper))) {
+          best = it;
+        }
       }
+      return best;
+    };
+    auto next = nearest([&](const Block& b) { return !contains(waiting_->blocked, b); });
+    const bool allow_contact = next == others.end();
+    if (allow_contact) {
+      next = nearest([&](const Block& b) { return !contains(waiting_->hopeless, b); });
     }
     if (next == others.end() && std::chrono::steady_clock::now() < deadline_) {
       return BT::NodeStatus::RUNNING;
@@ -206,8 +248,13 @@ public:
     }
 
     const Block target = *next;
-    RCLCPP_INFO(node_->get_logger(), "FindNextBlock: %zu blocks seen, next is %s at (%.2f, %.2f)", others.size(),
-                target.color.c_str(), target.position.x, target.position.y);
+    RCLCPP_INFO(node_->get_logger(), "FindNextBlock: %zu blocks seen, next is %s at (%.2f, %.2f), top at %.2f",
+                others.size(), target.color.c_str(), target.position.x, target.position.y, target.position.z);
+    if (allow_contact) {
+      RCLCPP_WARN(node_->get_logger(), "FindNextBlock: only blocked ones are left, so it may touch its neighbors");
+    }
+    setOutput("allow_contact", allow_contact);
+    setOutput("blocked", false);
     others.erase(next);
     setOutput("color", target.color);
     setOutput("position", target.position);
@@ -221,6 +268,7 @@ private:
   rclcpp::Node::SharedPtr node_;
   std::shared_ptr<Camera> camera_;
   std::shared_ptr<tf2_ros::Buffer> tf_;
+  std::shared_ptr<Waiting> waiting_;
   std::chrono::steady_clock::time_point deadline_;
 };
 
@@ -230,15 +278,16 @@ class CheckBlockGone : public BT::SyncActionNode
 {
 public:
   CheckBlockGone(const std::string& name, const BT::NodeConfig& config, rclcpp::Node::SharedPtr node,
-                 std::shared_ptr<Camera> camera, std::shared_ptr<int> sorted, std::shared_ptr<int> missed)
-    : SyncActionNode(name, config), node_(node), camera_(camera), sorted_(sorted), missed_(missed)
+                 std::shared_ptr<Camera> camera, std::shared_ptr<int> sorted, std::shared_ptr<int> missed,
+                 std::shared_ptr<Waiting> waiting)
+    : SyncActionNode(name, config), node_(node), camera_(camera), sorted_(sorted), missed_(missed), waiting_(waiting)
   {
   }
 
   static BT::PortsList providedPorts()
   {
     return {BT::InputPort<std::string>("color"), BT::InputPort<Blocks>("others"),
-            BT::BidirectionalPort<Point>("position")};
+            BT::BidirectionalPort<Point>("position"), BT::InputPort<bool>("empty", "the gripper held nothing")};
   }
 
   BT::NodeStatus tick() override
@@ -250,7 +299,8 @@ public:
     const Block* found = nullptr;
     const Blocks seen = camera_->blocks();
     for (const auto& block : seen) {
-      if (block.color == color && !contains(others, block) &&
+      if (block.color == color && !contains(others, block) && !wasBelow(block.position, target) &&
+          distance(block.position, target) < kMissRadius &&
           (!found || distance(block.position, target) < distance(found->position, target))) {
         found = &block;
       }
@@ -262,7 +312,14 @@ public:
       setOutput("position", found->position);
       return BT::NodeStatus::FAILURE;
     }
+    if (requireInput<bool>(*this, "empty")) {
+      ++*missed_;
+      RCLCPP_WARN(node_->get_logger(), "CheckBlockGone: missed, and the camera doesn't see the %s block now",
+                  color.c_str());
+      return BT::NodeStatus::FAILURE;
+    }
     ++*sorted_;
+    waiting_->clearNear(target);
     RCLCPP_INFO(node_->get_logger(), "CheckBlockGone: the %s block has left the table", color.c_str());
     return BT::NodeStatus::SUCCESS;
   }
@@ -271,7 +328,43 @@ private:
   rclcpp::Node::SharedPtr node_;
   std::shared_ptr<Camera> camera_;
   std::shared_ptr<int> sorted_, missed_;
+  std::shared_ptr<Waiting> waiting_;
 };
+
+// Sets a blocked block aside until one of its neighbors is gone. FAILURE if the block was
+// not blocked.
+class LeaveForLater : public BT::SyncActionNode
+{
+public:
+  LeaveForLater(const std::string& name, const BT::NodeConfig& config, rclcpp::Node::SharedPtr node,
+                std::shared_ptr<Waiting> waiting)
+    : SyncActionNode(name, config), node_(node), waiting_(waiting)
+  {
+  }
+
+  static BT::PortsList providedPorts()
+  {
+    return {BT::InputPort<std::string>("color"), BT::InputPort<Point>("position"),
+            BT::InputPort<bool>("allow_contact"), BT::InputPort<bool>("blocked")};
+  }
+
+  BT::NodeStatus tick() override
+  {
+    if (!requireInput<bool>(*this, "blocked")) {
+      return BT::NodeStatus::FAILURE;
+    }
+    const Block block{requireInput<std::string>(*this, "color"), requireInput<Point>(*this, "position")};
+    (requireInput<bool>(*this, "allow_contact") ? waiting_->hopeless : waiting_->blocked).push_back(block);
+    RCLCPP_INFO(node_->get_logger(), "LeaveForLater: other blocks are in the way of the %s block at (%.2f, %.2f)",
+                block.color.c_str(), block.position.x, block.position.y);
+    return BT::NodeStatus::SUCCESS;
+  }
+
+private:
+  rclcpp::Node::SharedPtr node_;
+  std::shared_ptr<Waiting> waiting_;
+};
+
 
 // Gives up on a block, so the sort can carry on with the others
 class SkipBlock : public BT::SyncActionNode
@@ -318,9 +411,10 @@ public:
       const int handled = *sorted_ + static_cast<int>(blackboard_->get<Blocks>("skipped").size());
       return limit <= 0 || handled < limit ? BT::NodeStatus::SUCCESS : BT::NodeStatus::FAILURE;
     });
-    factory_.registerNodeType<FindNextBlock>("FindNextBlock", node_, camera_, tf_);
+    factory_.registerNodeType<FindNextBlock>("FindNextBlock", node_, camera_, tf_, waiting_);
     factory_.registerNodeType<PickAndPlace>("PickAndPlace", node_, pick_client_);
-    factory_.registerNodeType<CheckBlockGone>("CheckBlockGone", node_, camera_, sorted_, missed_);
+    factory_.registerNodeType<CheckBlockGone>("CheckBlockGone", node_, camera_, sorted_, missed_, waiting_);
+    factory_.registerNodeType<LeaveForLater>("LeaveForLater", node_, waiting_);
     factory_.registerNodeType<SkipBlock>("SkipBlock", node_);
 
     server_ = rclcpp_action::create_server<SortTable>(
@@ -403,6 +497,7 @@ private:
   {
     *sorted_ = 0;
     *missed_ = 0;
+    *waiting_ = Waiting{};
     blackboard_ = BT::Blackboard::create();
     blackboard_->set("only_color", goal_handle->get_goal()->color);
     blackboard_->set("skipped", Blocks{});
@@ -416,7 +511,7 @@ private:
     auto result = std::make_shared<SortTable::Result>();
     result->sorted = *sorted_;
     result->missed = *missed_;
-    result->skipped = blackboard_->get<Blocks>("skipped").size();
+    result->skipped = blackboard_->get<Blocks>("skipped").size() + waiting_->hopeless.size();
     RCLCPP_INFO(node_->get_logger(), "Sort %s: %d sorted, %d missed picks, %d skipped", how, result->sorted,
                 result->missed, result->skipped);
     report(result);
@@ -431,6 +526,7 @@ private:
   rclcpp_action::Server<SortTable>::SharedPtr server_;
   std::shared_ptr<int> sorted_ = std::make_shared<int>(0);
   std::shared_ptr<int> missed_ = std::make_shared<int>(0);
+  std::shared_ptr<Waiting> waiting_ = std::make_shared<Waiting>();
   BT::BehaviorTreeFactory factory_;
   BT::Blackboard::Ptr blackboard_;
   BT::Tree tree_;

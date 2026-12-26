@@ -99,12 +99,16 @@ class BlockDetector:
         return (u + 0.5 - k[2]) / k[0], (v + 0.5 - k[5]) / k[4], 1.0
 
     @staticmethod
-    def point_at_height(origin, through, height):
-        """Where the line from origin through another point reaches a height, or None."""
-        dx, dy, dz = (b - a for a, b in zip(origin, through))
-        if dz == 0:
-            return None
-        distance = (height - origin[2]) / dz
-        if distance <= 0:
-            return None
-        return origin[0] + distance * dx, origin[1] + distance * dy
+    def uncovered(blocks):
+        """
+        Leave out the blocks that lie under another one.
+
+        Only a side of such a block is visible, so its position is wrong, and it can't be
+        picked before the block on top. blocks holds (color, (x, y, z of the top)).
+        """
+        def covers(upper, lower):
+            return (upper[2] - lower[2] > 0.03
+                    and np.hypot(upper[0] - lower[0], upper[1] - lower[1]) < 0.08)
+
+        return [(color, top) for color, top in blocks
+                if not any(covers(other, top) for _, other in blocks)]

@@ -17,16 +17,6 @@ def test_pixel_to_ray_off_center():
     assert ray == pytest.approx((0.5, -0.25, 1.0))
 
 
-def test_point_at_height_follows_the_line_down():
-    point = BlockDetector.point_at_height((0.0, 1.0, 2.0), (0.1, 1.2, 1.0), 0.5)
-    assert point == pytest.approx((0.15, 1.3))
-
-
-def test_point_at_height_is_none_when_looking_away_or_level():
-    assert BlockDetector.point_at_height((0.0, 0.0, 2.0), (0.0, 0.0, 3.0), 0.5) is None
-    assert BlockDetector.point_at_height((0.0, 0.0, 2.0), (1.0, 0.0, 2.0), 0.5) is None
-
-
 def test_find_centroids_detects_synthetic_square():
     detector = BlockDetector()
 
@@ -117,3 +107,15 @@ def test_measure_top_is_not_biased_by_noise():
     camera = camera_looking_down(2.0)
     top = BlockDetector.measure_top(square_contour(310, 230, 20), depth, CAMERA_MATRIX, *camera)
     assert top[2] == pytest.approx(0.5, abs=0.002)
+
+
+def test_uncovered_drops_the_lower_block_of_a_stack():
+    lower = ('red', (0.30, 1.50, 0.48))
+    upper = ('blue', (0.33, 1.50, 0.60))
+    beside = ('green', (0.45, 1.50, 0.50))
+    assert BlockDetector.uncovered([lower, upper, beside]) == [upper, beside]
+
+
+def test_uncovered_keeps_neighbors_of_equal_height():
+    blocks = [('red', (0.30, 1.50, 0.50)), ('red', (0.36, 1.50, 0.49))]
+    assert BlockDetector.uncovered(blocks) == blocks

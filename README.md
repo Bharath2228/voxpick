@@ -171,22 +171,21 @@ own.
 
 ## Vision-grounded pick & place
 
-The robot isn't limited to the 3 fixed poses anymore. There's a table with 16
-blocks on it (4 each of red, blue, green and yellow) and one bin per color
-beside the robot. A camera watches the workspace from above,
+The robot isn't limited to the 3 fixed poses anymore. There's a table with 28
+blocks on it (7 each of red, blue, green and yellow) and one bin per color
+beside the robot. The blocks are 8 to 16 cm tall, and four of them stand on top
+of another block. A camera watches the workspace from above,
 `arduinobot_vision`'s `color_detector` node finds the blocks, and
 `arduinobot_remote`'s `command_interpreter` node turns a plain-text (or
 voice) command into an actual pick-and-place sequence.
 
 - **How it finds the blocks**: HSV color thresholding on the overhead camera
-  feed. Each pixel becomes a line of sight, using the lens data from
-  `camera_info`. `tf2` turns that line from the camera's frame into the robot's,
-  and the block is where it crosses block height. If the camera moves, only its
-  pose in the URDF has to change.
-- **How it measures height**: the overhead camera also gives depth, and
-  `color_detector` publishes the middle and height of each block's top face on
-  `/measured_objects/<color>`. Picking doesn't use this yet; it still assumes
-  every block sits flat on the table.
+  feed, plus the camera's depth image. The depth of each pixel gives its position
+  in the camera's frame, and `tf2` turns that into the robot's frame, so the
+  detector knows the middle and height of each block's top face. If the camera
+  moves, only its pose in the URDF has to change.
+- **How it handles stacks**: a block under another one is left out until the top
+  one is gone, so stacks come apart from the top.
 - **How it decides what you asked for**: a small keyword/synonym matcher, on
   purpose not a paid LLM call — Claude Pro (the chat subscription) and the
   Anthropic API are separate products with separate billing, and I didn't
@@ -194,28 +193,33 @@ voice) command into an actual pick-and-place sequence.
   function (`extract_target_color` in `command_interpreter.py`), so swapping
   in a real LLM later is a small, contained change if I ever want it.
 - **How it picks which block**: if several blocks match, it takes the one
-  nearest the gripper.
+  nearest the gripper. A block that others are in the way of is left for later.
 - **How it checks its work**: `sort_server` runs every pick and sort as a
-  [Behavior Tree](https://www.behaviortree.dev/). After each pick it checks with
-  the camera that the block has left the table. If not, it tries again from the
-  block's new position, up to three times, then skips that block and carries on.
+  [Behavior Tree](https://www.behaviortree.dev/). After the lift, the fingers
+  show whether there is a block between them; if not, the arm skips the trip to
+  the bin. After the trip, the camera checks that the block has left the table.
+  Either way, a missed block is tried again from its new position, up to three
+  times, then skipped.
 - **How it actually moves a block**: `task_server` builds one
   [MoveIt Task Constructor](https://moveit.github.io/moveit_task_constructor/)
   (MTC) task: open gripper, approach, descend, close, lift, move above the
   matching bin, lower, release, rise above the bin. The whole sequence is planned
   before the arm moves, so an unreachable bin is caught before the block is
-  picked up rather than while holding it.
+  picked up rather than while holding it. Blocks are dropped in turn at four spots
+  in the bin, so they don't pile up and roll out.
 - **What the fourth joint does**: the arm started with 3 joints, enough to reach
   a position but not to choose the gripper's angle there. `wrist_joint` adds
   that pitch (negative tilts the gripper down). A pick keeps the wrist straight
   if it can and bends it, up to 50 degrees, if another block is in the way.
   `joint_4` and `joint_5` are the gripper fingers.
 - **How it avoids the other blocks**: `task_server` adds every block the camera
-  has seen in the last minute to MoveIt's planning scene. If there is no clear
-  way in, it picks the block anyway and logs a warning.
+  has seen in the last minute to MoveIt's planning scene, at its measured height.
+  If only blocked blocks are left, the gripper may brush neighbors of about the
+  same height, but never taller ones.
 
-One limit: the camera check shows that a block left the table, not that it
-landed in the bin.
+Two limits: the camera check shows that a block left the table, not that it
+landed in the bin. And the gripper can't turn sideways, so where blocks stand
+very close together it can fail to get between them and skip a block.
 
 The pick-and-place speed is set by `kVelocityScale` and `kAccelerationScale`
 at the top of `task_server.cpp`, as fractions of the limits in
