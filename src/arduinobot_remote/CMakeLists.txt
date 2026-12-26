@@ -46,9 +46,18 @@ add_executable(bt_demo src/bt_demo.cpp)
 ament_target_dependencies(bt_demo
   "behaviortree_cpp")
 
+add_executable(bt_pick_demo src/bt_pick_demo.cpp)
+ament_target_dependencies(bt_pick_demo
+  "arduinobot_msgs"
+  "behaviortree_cpp"
+  "geometry_msgs"
+  "rclcpp"
+  "rclcpp_action")
+
 install(TARGETS
   mtc_demo
   bt_demo
+  bt_pick_demo
   DESTINATION lib/${PROJECT_NAME}
 )
 
