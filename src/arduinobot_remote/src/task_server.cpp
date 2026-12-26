@@ -40,8 +40,8 @@ namespace mtc = moveit::task_constructor;
 namespace arduinobot_remote
 {
 // Pick-and-place speed, as a fraction of the limits in joint_limits.yaml
-constexpr double kVelocityScale = 0.05;
-constexpr double kAccelerationScale = 0.1;
+constexpr double kVelocityScale = 0.15;
+constexpr double kAccelerationScale = 0.3;
 
 // How far (rad) the wrist may bend from straight in the solved IK targets
 constexpr double kWristTolerance = 0.02;
@@ -491,7 +491,8 @@ private:
     task.add(move_to("move above bin", pipeline_planner_, "arm", *above_bin_joints));
     task.add(move_to("lower to release", pipeline_planner_, "arm", *release_joints));
     task.add(move_to("release block", joint_interpolation, "gripper", gripper_open));
-    task.add(move_to("return to base", pipeline_planner_, "arm", std::string("home")));
+    // Wait above the bin: at home the arm would hide part of the table from the camera
+    task.add(move_to("rise above bin", pipeline_planner_, "arm", *above_bin_joints));
     return true;
   }
 

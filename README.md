@@ -192,7 +192,7 @@ voice) command into an actual pick-and-place sequence.
 - **How it actually moves a block**: `task_server` builds one
   [MoveIt Task Constructor](https://moveit.github.io/moveit_task_constructor/)
   (MTC) task: open gripper, approach, descend, close, lift, move above the
-  matching bin, lower, release, return to base. The whole sequence is planned
+  matching bin, lower, release, rise above the bin. The whole sequence is planned
   before the arm moves, so an unreachable bin is caught before the block is
   picked up rather than while holding it.
 - **What the fourth joint does**: the arm started with 3 joints, enough to reach
