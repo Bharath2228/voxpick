@@ -10,10 +10,42 @@
 #include <moveit/robot_state/robot_state.hpp>
 
 #include <map>
+#include <optional>
 #include <string>
 #include <thread>
 
 using namespace moveit::task_constructor;
+
+// Motion speed, as a fraction of the limits in joint_limits.yaml (15 rad/s, 7.5 rad/s^2)
+constexpr double kVelocityScale = 0.05;
+constexpr double kAccelerationScale = 0.1;
+
+// MTC's Cartesian goals also constrain orientation, which this 3-DOF arm can't
+// satisfy, so solve position-only IK (position_only_ik in kinematics.yaml) and
+// plan to the resulting joint values. The position is in base_link, which
+// coincides with the model frame.
+std::optional<std::map<std::string, double>> solvePositionIK(
+    const moveit::core::RobotModelConstPtr& robot_model, double x, double y, double z)
+{
+  geometry_msgs::msg::Pose pose;
+  pose.position.x = x;
+  pose.position.y = y;
+  pose.position.z = z;
+  pose.orientation.w = 1.0;
+
+  moveit::core::RobotState state(robot_model);
+  state.setToDefaultValues();
+  const auto* arm_group = state.getJointModelGroup("arm");
+  if (!state.setFromIK(arm_group, pose, "gripper_tcp", 1.0)) {
+    return std::nullopt;
+  }
+
+  std::map<std::string, double> joints;
+  for (const auto& joint : arm_group->getActiveJointModelNames()) {
+    joints[joint] = state.getVariablePosition(joint);
+  }
+  return joints;
+}
 
 int main(int argc, char** argv)
 {
@@ -23,7 +55,7 @@ int main(int argc, char** argv)
   std::thread spin_thread([node]() { rclcpp::spin(node); });
 
   Task task;
-  task.stages()->setName("mtc demo pick sequence");
+  task.stages()->setName("mtc demo pick and place");
   task.loadRobotModel(node);
   task.setProperty("group", "arm");
 
@@ -38,6 +70,14 @@ int main(int argc, char** argv)
   cartesian_path->setPrecision(precision);
   auto pipeline_planner = std::make_shared<solvers::PipelinePlanner>(node);
 
+  // slow every motion down to a fraction of the joint_limits.yaml maximums
+  for (const solvers::PlannerInterfacePtr& solver :
+       {solvers::PlannerInterfacePtr(joint_interpolation), solvers::PlannerInterfacePtr(cartesian_path),
+        solvers::PlannerInterfacePtr(pipeline_planner)}) {
+    solver->setMaxVelocityScalingFactor(kVelocityScale);
+    solver->setMaxAccelerationScalingFactor(kAccelerationScale);
+  }
+
   // open gripper
   std::map<std::string, double> gripper_open = {{"joint_4", -0.2}, {"joint_5", 0.2}};
   auto open_gripper = std::make_unique<stages::MoveTo>("open gripper", joint_interpolation);
@@ -45,33 +85,22 @@ int main(int argc, char** argv)
   open_gripper->setGoal(gripper_open);
   task.add(std::move(open_gripper));
 
-  // approach: 0.30m above red_block_1 (base_link coincides with the model frame).
-  // MTC's Cartesian goals also constrain orientation, which this 3-DOF arm can't
-  // satisfy, so solve position-only IK here and plan to the resulting joint values.
-  geometry_msgs::msg::Pose approach_pose;
-  approach_pose.position.x = -0.386;
-  approach_pose.position.y = 1.5;
-  approach_pose.position.z = 0.45 + 0.30;
-  approach_pose.orientation.w = 1.0;  // ignored: kinematics.yaml sets position_only_ik
-
-  moveit::core::RobotState approach_state(task.getRobotModel());
-  approach_state.setToDefaultValues();
-  const auto* arm_group = approach_state.getJointModelGroup("arm");
-  if (!approach_state.setFromIK(arm_group, approach_pose, "gripper_tcp", 1.0)) {
-    RCLCPP_ERROR(node->get_logger(), "No IK solution for the approach position");
+  // solve every IK target up front, using the same heights as task_server
+  const auto approach_joints = solvePositionIK(task.getRobotModel(), -0.386, 1.5, 0.45 + 0.30);  // red_block_1
+  const auto above_bin_joints = solvePositionIK(task.getRobotModel(), -1.35, 1.3, 0.1 + 0.72);   // red bin
+  const auto release_joints = solvePositionIK(task.getRobotModel(), -1.35, 1.3, 0.1 + 0.32);
+  if (!approach_joints || !above_bin_joints || !release_joints) {
+    RCLCPP_ERROR(node->get_logger(), "No IK solution for the %s position",
+                 !approach_joints ? "approach" : !above_bin_joints ? "above bin" : "release");
     rclcpp::shutdown();
     spin_thread.join();
     return 1;
   }
 
-  std::map<std::string, double> approach_joints;
-  for (const auto& joint : arm_group->getActiveJointModelNames()) {
-    approach_joints[joint] = approach_state.getVariablePosition(joint);
-  }
-
+  // approach: 0.30m above the block
   auto approach = std::make_unique<stages::MoveTo>("approach", pipeline_planner);
   approach->setGroup("arm");
-  approach->setGoal(approach_joints);
+  approach->setGoal(*approach_joints);
   task.add(std::move(approach));
 
   // descend: relative move down 0.21m, to 0.09m above the block
@@ -102,6 +131,27 @@ int main(int argc, char** argv)
   lift->setIKFrame("gripper_tcp");
   lift->setDirection(lift_direction);
   task.add(std::move(lift));
+
+  // carry the block above the red bin, then lower it to the release height
+  auto move_above_bin = std::make_unique<stages::MoveTo>("move above bin", pipeline_planner);
+  move_above_bin->setGroup("arm");
+  move_above_bin->setGoal(*above_bin_joints);
+  task.add(std::move(move_above_bin));
+
+  auto lower_to_release = std::make_unique<stages::MoveTo>("lower to release", pipeline_planner);
+  lower_to_release->setGroup("arm");
+  lower_to_release->setGoal(*release_joints);
+  task.add(std::move(lower_to_release));
+
+  auto release = std::make_unique<stages::MoveTo>("release block", joint_interpolation);
+  release->setGroup("gripper");
+  release->setGoal(gripper_open);
+  task.add(std::move(release));
+
+  auto return_to_base = std::make_unique<stages::MoveTo>("return to base", pipeline_planner);
+  return_to_base->setGroup("arm");
+  return_to_base->setGoal("home");
+  task.add(std::move(return_to_base));
 
   try {
     task.init();
