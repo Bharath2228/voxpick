@@ -189,7 +189,7 @@ voice) command into an actual pick-and-place sequence.
   in a real LLM later is a small, contained change if I ever want it.
 - **How it picks which block**: if several blocks match, it takes the one
   nearest the gripper.
-- **How it sorts the table**: `sort_server` runs a
+- **How it checks its work**: `sort_server` runs every pick and sort as a
   [Behavior Tree](https://www.behaviortree.dev/). After each pick it checks with
   the camera that the block has left the table. If not, it tries again from the
   block's new position, up to three times, then skips that block and carries on.
@@ -208,8 +208,8 @@ voice) command into an actual pick-and-place sequence.
   has seen in the last minute to MoveIt's planning scene. If there is no clear
   way in, it picks the block anyway and logs a warning.
 
-Two limits: the camera check shows that a block left the table, not that it
-landed in the bin, and single picks ("pick up the red one") are not checked.
+One limit: the camera check shows that a block left the table, not that it
+landed in the bin.
 
 The pick-and-place speed is set by `kVelocityScale` and `kAccelerationScale`
 at the top of `task_server.cpp`, as fractions of the limits in
@@ -225,7 +225,7 @@ Sort the whole table, or just one color:
 ros2 topic pub --once /voice_command std_msgs/msg/String "{data: 'sort'}"
 ros2 topic pub --once /voice_command std_msgs/msg/String "{data: 'sort out the red blocks'}"
 ```
-Stop a sort (if the arm is holding a block, it drops it at the next pick):
+Stop a pick or a sort (if the arm is holding a block, it drops it at the next pick):
 ```bash
 ros2 topic pub --once /voice_command std_msgs/msg/String "{data: 'stop'}"
 ```

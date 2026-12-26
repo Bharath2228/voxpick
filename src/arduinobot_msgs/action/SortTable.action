@@ -1,5 +1,6 @@
 # Goal
 string color  # red, blue, green or yellow; empty sorts every color
+int32 limit   # stop after this many blocks; 0 sorts all of them
 ---
 # Result
 int32 sorted

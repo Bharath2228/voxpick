@@ -1,7 +1,7 @@
 // Sorts the table with a Behavior Tree and checks every pick with the camera.
 //
 // Offers the action "sort_table" (arduinobot_msgs/action/SortTable). command_interpreter
-// calls it for "sort" commands. Canceling it halts the tree, which cancels the current
+// calls it for "sort" and "pick up the red one" (one block of one color). Canceling it halts the tree, which cancels the current
 // pick and stops the arm.
 
 #include <behaviortree_cpp/bt_factory.h>
@@ -27,13 +27,14 @@
 using namespace std::chrono_literals;
 using Point = geometry_msgs::msg::Point;
 
-// The loop ends when FindNextBlock fails, meaning there is nothing left to pick
+// The loop ends when enough blocks were handled, or when FindNextBlock finds none
 static const char* kTreeXml = R"(
 <root BTCPP_format="4">
   <BehaviorTree ID="SortTable">
     <Inverter>
       <KeepRunningUntilFailure>
         <Sequence>
+          <BelowLimit/>
           <FindNextBlock only_color="{only_color}" skipped="{skipped}" color="{color}" position="{target}" others="{others}"/>
           <Fallback>
             <RetryUntilSuccessful num_attempts="3">
@@ -312,6 +313,11 @@ public:
       tf_listener_(*tf_, node, false),  // the main loop spins the node
       pick_client_(rclcpp_action::create_client<PickAndPlace::Task>(node, "task_server"))
   {
+    factory_.registerSimpleCondition("BelowLimit", [this](BT::TreeNode&) {
+      const int limit = goal_handle_->get_goal()->limit;
+      const int handled = *sorted_ + static_cast<int>(blackboard_->get<Blocks>("skipped").size());
+      return limit <= 0 || handled < limit ? BT::NodeStatus::SUCCESS : BT::NodeStatus::FAILURE;
+    });
     factory_.registerNodeType<FindNextBlock>("FindNextBlock", node_, camera_, tf_);
     factory_.registerNodeType<PickAndPlace>("PickAndPlace", node_, pick_client_);
     factory_.registerNodeType<CheckBlockGone>("CheckBlockGone", node_, camera_, sorted_, missed_);
