@@ -1,6 +1,6 @@
 # 3-dof-bot
 
-A ROS 2 workspace for a 3-DOF robotic arm: URDF/description, Gazebo/Ignition
+A ROS 2 workspace for a 4-DOF robotic arm: URDF/description, Gazebo/Ignition
 simulation, `ros2_control`-based control, MoveIt motion planning, and a
 remote/voice (Alexa) interface.
 
@@ -195,10 +195,13 @@ voice) command into an actual pick-and-place sequence.
   matching bin, lower, release, return to base. The whole sequence is planned
   before the arm moves, so an unreachable bin is caught before the block is
   picked up rather than while holding it.
-- **How it copes with only 3 joints**: the arm can reach a position but can't
-  also choose the gripper's angle there. The long moves therefore solve IK for
-  position only and plan to the resulting joint angles, and the straight-line
-  descend and lift let the gripper tilt as it goes.
+- **What the fourth joint does**: the arm started with 3 joints, enough to reach
+  a position but not to choose the gripper's angle there. `wrist_joint` adds
+  that pitch (negative tilts the gripper down). Picking doesn't use it yet: the
+  long moves solve IK for position only with the wrist held straight, because
+  the grasp and release heights are tuned for that, and the straight-line
+  descend and lift let the gripper tilt as it goes. `joint_4` and `joint_5` are
+  the gripper fingers.
 
 Two things it doesn't do yet: check whether a grasp actually worked, or tell
 MoveIt about the other blocks on the table, so it won't plan around them.
@@ -361,7 +364,7 @@ Watch this terminal's output for a few seconds after launch:
   `color_detector` with `ros2 run`.
 
 - **MTC planning fails with `Unable to sample any valid states for goal
-  tree` or `min_fraction not met`** — usually the 3-DOF limitation above. Give
+  tree` or `min_fraction not met`** — the arm can't hold every gripper angle. Give
   `MoveTo` joint values from position-only IK instead of a Cartesian target,
   and raise `CartesianPrecision.rotational` for straight-line moves (the
   default is only 0.01 rad).

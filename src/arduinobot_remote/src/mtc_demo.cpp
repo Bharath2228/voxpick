@@ -9,10 +9,12 @@
 #include <moveit/robot_state/cartesian_interpolator.hpp>
 #include <moveit/robot_state/robot_state.hpp>
 
+#include <cmath>
 #include <map>
 #include <optional>
 #include <string>
 #include <thread>
+#include <vector>
 
 using namespace moveit::task_constructor;
 
@@ -20,23 +22,30 @@ using namespace moveit::task_constructor;
 constexpr double kVelocityScale = 0.05;
 constexpr double kAccelerationScale = 0.1;
 
-// MTC's Cartesian goals also constrain orientation, which this 3-DOF arm can't
-// satisfy, so solve position-only IK (position_only_ik in kinematics.yaml) and
-// plan to the resulting joint values. The position is in base_link, which
-// coincides with the model frame.
+// How far (rad) the wrist may bend from straight in the solved IK targets
+constexpr double kWristTolerance = 0.02;
+
+// MTC's Cartesian goals also constrain orientation, which this 4-DOF arm can only
+// partly choose, so solve position-only IK (position_only_ik in kinematics.yaml) and
+// plan to the resulting joint values. Position alone leaves the wrist free, and IK can
+// then tilt the gripper up over a bin, so hold the wrist straight (the grasp and release
+// heights are tuned for that). The position is in base_link, which coincides with the
+// model frame.
 std::optional<std::map<std::string, double>> solvePositionIK(
     const moveit::core::RobotModelConstPtr& robot_model, double x, double y, double z)
 {
-  geometry_msgs::msg::Pose pose;
-  pose.position.x = x;
-  pose.position.y = y;
-  pose.position.z = z;
-  pose.orientation.w = 1.0;
+  Eigen::Isometry3d pose = Eigen::Isometry3d::Identity();
+  pose.translation() = Eigen::Vector3d(x, y, z);
 
   moveit::core::RobotState state(robot_model);
   state.setToDefaultValues();
   const auto* arm_group = state.getJointModelGroup("arm");
-  if (!state.setFromIK(arm_group, pose, "gripper_tcp", 1.0)) {
+  // How far each joint may end up from its default (0) position
+  std::vector<double> max_offsets;
+  for (const auto& joint : arm_group->getActiveJointModelNames()) {
+    max_offsets.push_back(joint == "wrist_joint" ? kWristTolerance : M_PI);
+  }
+  if (!state.setFromIK(arm_group, pose, "gripper_tcp", max_offsets, 1.0)) {
     return std::nullopt;
   }
 
@@ -63,7 +72,7 @@ int main(int argc, char** argv)
 
   auto joint_interpolation = std::make_shared<solvers::JointInterpolationPlanner>();
   auto cartesian_path = std::make_shared<solvers::CartesianPath>();
-  // The gripper must tilt as this 3-DOF arm moves vertically, so allow any rotation
+  // The gripper tilts as the arm moves vertically, so allow any rotation
   // (> pi rad); the default 0.01 rad limit makes descend and lift fail.
   moveit::core::CartesianPrecision precision;
   precision.rotational = 3.2;

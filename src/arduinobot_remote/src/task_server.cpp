@@ -37,6 +37,9 @@ namespace arduinobot_remote
 constexpr double kVelocityScale = 0.05;
 constexpr double kAccelerationScale = 0.1;
 
+// How far (rad) the wrist may bend from straight in the solved IK targets
+constexpr double kWristTolerance = 0.02;
+
 // gripper_tcp heights relative to the block / drop zone position
 constexpr double kApproachHeight = 0.30;
 constexpr double kGraspHeight = 0.09;
@@ -158,22 +161,26 @@ private:
     std::thread{ std::bind(&TaskServer::execute, this, _1), goal_handle }.detach();
   }
 
-  // MTC's Cartesian goals also constrain orientation, which this 3-DOF arm can't
-  // satisfy, so solve position-only IK (position_only_ik in kinematics.yaml) and
-  // plan to the resulting joint values. The position is in base_link, which
-  // coincides with the model frame.
+  // MTC's Cartesian goals also constrain orientation, which this 4-DOF arm can only
+  // partly choose, so solve position-only IK (position_only_ik in kinematics.yaml) and
+  // plan to the resulting joint values. Position alone leaves the wrist free, and IK can
+  // then tilt the gripper up over a bin, so hold the wrist straight (the grasp and release
+  // heights are tuned for that). The position is in base_link, which coincides with the
+  // model frame.
   std::optional<std::map<std::string, double>> solvePositionIK(double x, double y, double z)
   {
-    geometry_msgs::msg::Pose pose;
-    pose.position.x = x;
-    pose.position.y = y;
-    pose.position.z = z;
-    pose.orientation.w = 1.0;
+    Eigen::Isometry3d pose = Eigen::Isometry3d::Identity();
+    pose.translation() = Eigen::Vector3d(x, y, z);
 
     moveit::core::RobotState state(arm_move_group_->getRobotModel());
     state.setToDefaultValues();
     const auto* arm_group = state.getJointModelGroup("arm");
-    if (!state.setFromIK(arm_group, pose, "gripper_tcp", 1.0)) {
+    // How far each joint may end up from its default (0) position
+    std::vector<double> max_offsets;
+    for (const auto& joint : arm_group->getActiveJointModelNames()) {
+      max_offsets.push_back(joint == "wrist_joint" ? kWristTolerance : M_PI);
+    }
+    if (!state.setFromIK(arm_group, pose, "gripper_tcp", max_offsets, 1.0)) {
       RCLCPP_ERROR(get_logger(), "No IK solution for position (%.3f, %.3f, %.3f)", x, y, z);
       return std::nullopt;
     }
@@ -200,7 +207,7 @@ private:
     }
     auto joint_interpolation = std::make_shared<mtc::solvers::JointInterpolationPlanner>();
     auto cartesian_path = std::make_shared<mtc::solvers::CartesianPath>();
-    // The gripper must tilt as this 3-DOF arm moves vertically, so allow any rotation
+    // The gripper tilts as the arm moves vertically, so allow any rotation
     // (> pi rad); the default 0.01 rad limit makes descend and lift fail.
     moveit::core::CartesianPrecision precision;
     precision.rotational = 3.2;
@@ -347,13 +354,13 @@ private:
     auto result = std::make_shared<arduinobot_msgs::action::ArduinobotTask::Result>();
 
     if(goal_handle->get_goal()->task_number == 0){
-        arm_joint_goal_= {0.0, 0.0, 0.0};
+        arm_joint_goal_= {0.0, 0.0, 0.0, 0.0};
         gripper_joint_goal_= {-0.7, 0.7};
     }else if (goal_handle->get_goal()->task_number == 1){
-        arm_joint_goal_ = {-1.14, -0.6, -0.07};
+        arm_joint_goal_ = {-1.14, -0.6, -0.07, 0.0};
         gripper_joint_goal_ = {0.0, 0.0};
     } else if(goal_handle->get_goal()->task_number == 2){
-        arm_joint_goal_ = {-1.57, -0.0, -0.9};
+        arm_joint_goal_ = {-1.57, -0.0, -0.9, 0.0};
         gripper_joint_goal_ = {0.0, 0.0};
     } else {
         RCLCPP_ERROR(get_logger(), "Invalide Task Number");

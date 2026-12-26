@@ -17,6 +17,11 @@ joint_limits:
     max_velocity: 15.0
     has_acceleration_limits: true
     max_acceleration: 7.5
+  wrist_joint:
+    has_velocity_limits: true
+    max_velocity: 15.0
+    has_acceleration_limits: true
+    max_acceleration: 7.5
   joint_4:
     has_velocity_limits: true
     max_velocity: 15.0

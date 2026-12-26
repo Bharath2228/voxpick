@@ -108,6 +108,24 @@
         </collision>
     </link>
 
+    <!-- Wrist servo housing: a drum lying along the wrist's rotation axis (X) -->
+    <link name="wrist_link">
+        <xacro:default_inertial mass="0.05"/>
+        <visual>
+            <origin rpy="0 ${PI / 2} 0" xyz="0.01 0 0"/>
+            <geometry>
+                <cylinder radius="0.09" length="0.14"/>
+            </geometry>
+            <material name="orange"/>
+        </visual>
+        <collision>
+            <origin rpy="0 ${PI / 2} 0" xyz="0.01 0 0"/>
+            <geometry>
+                <cylinder radius="0.09" length="0.14"/>
+            </geometry>
+        </collision>
+    </link>
+
     <link name="claw_support">
         <xacro:default_inertial mass="0.05"/>
         <visual>
@@ -228,10 +246,20 @@
                effort="${effort}" velocity="${velocity}"/>
     </joint>
 
-    <joint name ="horizontal_arm_to_claw_support" type="fixed">
+    <!-- Wrist pitch: negative tilts the gripper down, 0 keeps it in line with the forearm -->
+    <joint name ="wrist_joint" type="revolute">
         <parent link="horizontal_arm"/>
-        <child link = "claw_support"/>
+        <child link = "wrist_link"/>
         <origin xyz="0 0.82 0"/>
+        <axis xyz="1 0 0"/>
+        <limit lower="-${PI / 2}" upper="${PI / 2}"
+               effort="${effort}" velocity="${velocity}"/>
+    </joint>
+
+    <joint name ="wrist_link_to_claw_support" type="fixed">
+        <parent link="wrist_link"/>
+        <child link = "claw_support"/>
+        <origin xyz="0 0 0"/>
     </joint>
 
     <joint name ="joint_4" type="revolute">
