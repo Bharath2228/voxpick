@@ -66,6 +66,12 @@ def generate_launch_description():
         additional_env={"PYTHONNOUSERSITE": "1"},
     )
 
+    sort_server_node = Node(
+        package="arduinobot_remote",
+        executable="sort_server",
+        parameters=[{"use_sim_time": is_sim}],
+    )
+
     command_interpreter_node = Node(
         package="arduinobot_remote",
         executable="command_interpreter.py",
@@ -77,5 +83,6 @@ def generate_launch_description():
         task_server_node,
         alexa_interface_node,
         color_detector_node,
+        sort_server_node,
         command_interpreter_node,
     ])

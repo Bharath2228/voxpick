@@ -15,6 +15,7 @@
 #include <moveit/task_constructor/stages/move_relative.h>
 #include <moveit/task_constructor/stages/move_to.h>
 #include <moveit_msgs/msg/collision_object.hpp>
+#include <moveit_task_constructor_msgs/action/execute_task_solution.hpp>
 #include <shape_msgs/msg/solid_primitive.hpp>
 #include <geometry_msgs/msg/point.hpp>
 #include <geometry_msgs/msg/point_stamped.hpp>
@@ -26,6 +27,8 @@
 #include <mutex>
 #include <thread>
 #include <cmath>
+#include <functional>
+#include <future>
 #include <limits>
 #include <map>
 #include <optional>
@@ -82,6 +85,8 @@ public:
         this, "task_server", std::bind(&TaskServer::goalCallback, this, _1, _2),
         std::bind(&TaskServer::cancelCallback, this, _1),
         std::bind(&TaskServer::acceptedCallback, this, _1));
+
+    execute_client_ = rclcpp_action::create_client<ExecuteTaskSolution>(this, "execute_task_solution");
 
     this->declare_parameter<std::vector<double>>("table_size", {1.5, 1.5, 0.4});
     this->declare_parameter<std::vector<double>>("table_pose", {0.0, 1.5, 0.2});
@@ -158,6 +163,9 @@ private:
   std::vector<double> arm_joint_goal_, gripper_joint_goal_;
   std::map<std::string, std::vector<double>> drop_zone_poses_;
   mtc::solvers::PipelinePlannerPtr pipeline_planner_;
+
+  using ExecuteTaskSolution = moveit_task_constructor_msgs::action::ExecuteTaskSolution;
+  rclcpp_action::Client<ExecuteTaskSolution>::SharedPtr execute_client_;
 
   struct SeenBlock
   {
@@ -496,6 +504,57 @@ private:
     return true;
   }
 
+  // Waits for an answer from move_group, but gives up if move_group is gone. Calls
+  // while_waiting about 20 times a second.
+  template <typename Future>
+  bool waitForMoveGroup(const Future& future, const std::function<void()>& while_waiting = [] {})
+  {
+    while (future.wait_for(std::chrono::milliseconds(50)) != std::future_status::ready) {
+      if (!rclcpp::ok() || !execute_client_->action_server_is_ready()) {
+        return false;
+      }
+      while_waiting();
+    }
+    return true;
+  }
+
+  // Same request as mtc::Task::execute(), which would wait forever if move_group crashed
+  bool executeSolution(mtc::Task& task, const std::function<bool()>& is_canceling)
+  {
+    ExecuteTaskSolution::Goal goal;
+    task.solutions().front()->toMsg(goal.solution, &task.introspection());
+
+    const auto goal_future = execute_client_->async_send_goal(goal);
+    if (!waitForMoveGroup(goal_future)) {
+      RCLCPP_ERROR(get_logger(), "MoveIt stopped responding, restart the launch");
+      return false;
+    }
+    const auto execution = goal_future.get();
+    if (!execution) {
+      RCLCPP_ERROR(get_logger(), "MoveIt rejected the pick and place");
+      return false;
+    }
+    const auto result_future = execute_client_->async_get_result(execution);
+    // Stopping only the current move is not enough: the next one could still start
+    bool cancel_sent = false;
+    const auto forward_cancel = [&] {
+      if (is_canceling() && !cancel_sent) {
+        execute_client_->async_cancel_goal(execution);
+        cancel_sent = true;
+      }
+    };
+    if (!waitForMoveGroup(result_future, forward_cancel)) {
+      RCLCPP_ERROR(get_logger(), "MoveIt stopped during the pick and place, restart the launch");
+      return false;
+    }
+    const auto error_code = result_future.get().result->error_code.val;
+    if (error_code != moveit_msgs::msg::MoveItErrorCodes::SUCCESS) {
+      RCLCPP_ERROR(get_logger(), "Pick and place execution failed (MoveIt error code %d)", error_code);
+      return false;
+    }
+    return true;
+  }
+
   void executeDynamicPick(const std::shared_ptr<rclcpp_action::ServerGoalHandle<arduinobot_msgs::action::ArduinobotTask>> goal_handle)
   {
     const auto& target_x = goal_handle->get_goal()->target_x;
@@ -532,6 +591,12 @@ private:
     auto drop_pose_it = drop_zone_poses_.find(target_color[nearest_index]);
     if (drop_pose_it == drop_zone_poses_.end()) {
       RCLCPP_ERROR(get_logger(), "Unknown drop zone color: %s", target_color[nearest_index].c_str());
+      goal_handle->abort(result);
+      return;
+    }
+
+    if (!execute_client_->wait_for_action_server(std::chrono::seconds(2))) {
+      RCLCPP_ERROR(get_logger(), "MoveIt isn't running, can't pick");
       goal_handle->abort(result);
       return;
     }
@@ -580,11 +645,10 @@ private:
     }
 
     setCarriedColor(target_color[nearest_index]);
-    const auto execution = task->execute(*task->solutions().front());
+    const bool executed = executeSolution(*task, [&] { return goal_handle->is_canceling(); });
     forgetBlock(x, y);
     setCarriedColor("");
-    if (execution.val != moveit_msgs::msg::MoveItErrorCodes::SUCCESS) {
-      RCLCPP_ERROR(get_logger(), "Pick and place execution failed (MoveIt error code %d)", execution.val);
+    if (!executed) {
       if (goal_handle->is_canceling()) {
         goal_handle->canceled(result);
       } else {

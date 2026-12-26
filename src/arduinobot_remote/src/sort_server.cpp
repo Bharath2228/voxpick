@@ -1,8 +1,8 @@
-// A Behavior Tree that sorts the table and checks every pick with the camera.
+// Sorts the table with a Behavior Tree and checks every pick with the camera.
 //
-// Usage (with the full stack running): ros2 run arduinobot_remote bt_sort_demo [color]
-//   color: red, blue, green or yellow (default: all of them)
-// Ctrl+C halts the tree, which cancels the current pick and stops the arm.
+// Offers the action "sort_table" (arduinobot_msgs/action/SortTable). command_interpreter
+// calls it for "sort" commands. Canceling it halts the tree, which cancels the current
+// pick and stops the arm.
 
 #include <behaviortree_cpp/bt_factory.h>
 #include <geometry_msgs/msg/point.hpp>
@@ -12,6 +12,7 @@
 #include <tf2_ros/buffer.h>
 #include <tf2_ros/transform_listener.h>
 
+#include "arduinobot_msgs/action/sort_table.hpp"
 #include "bt_nodes.hpp"
 
 #include <algorithm>
@@ -33,7 +34,7 @@ static const char* kTreeXml = R"(
     <Inverter>
       <KeepRunningUntilFailure>
         <Sequence>
-          <FindNextBlock skipped="{skipped}" color="{color}" position="{target}" others="{others}"/>
+          <FindNextBlock only_color="{only_color}" skipped="{skipped}" color="{color}" position="{target}" others="{others}"/>
           <Fallback>
             <RetryUntilSuccessful num_attempts="3">
               <Sequence>
@@ -85,9 +86,9 @@ bool contains(const Blocks& blocks, const Block& block)
 class Camera
 {
 public:
-  Camera(rclcpp::Node::SharedPtr node, const std::vector<std::string>& colors)
+  explicit Camera(rclcpp::Node::SharedPtr node)
   {
-    for (const auto& color : colors) {
+    for (const std::string color : {"red", "blue", "green", "yellow"}) {
       subscriptions_.push_back(node->create_subscription<geometry_msgs::msg::PointStamped>(
           "/detected_objects/" + color, 50,
           [this, color](const geometry_msgs::msg::PointStamped& msg) { add({color, msg.point}); }));
@@ -165,7 +166,8 @@ public:
 
   static BT::PortsList providedPorts()
   {
-    return {BT::InputPort<Blocks>("skipped"), BT::OutputPort<std::string>("color"),
+    return {BT::InputPort<std::string>("only_color", "empty for all colors"), BT::InputPort<Blocks>("skipped"),
+            BT::OutputPort<std::string>("color"),
             BT::OutputPort<Point>("position"),
             BT::OutputPort<Blocks>("others", "blocks that should still be there after the pick")};
   }
@@ -178,6 +180,7 @@ public:
 
   BT::NodeStatus onRunning() override
   {
+    const auto only_color = requireInput<std::string>(*this, "only_color");
     const auto skipped = requireInput<Blocks>(*this, "skipped");
     // Detections are in base_link too; main() has checked that this transform exists
     const auto transform = tf_->lookupTransform("base_link", "gripper_tcp", tf2::TimePointZero);
@@ -188,7 +191,7 @@ public:
     Blocks others = camera_->blocks();
     auto next = others.end();
     for (auto it = others.begin(); it != others.end(); ++it) {
-      if (!contains(skipped, *it) &&
+      if ((only_color.empty() || it->color == only_color) && !contains(skipped, *it) &&
           (next == others.end() || distance(it->position, gripper) < distance(next->position, gripper))) {
         next = it;
       }
@@ -299,6 +302,135 @@ private:
   rclcpp::Node::SharedPtr node_;
 };
 
+// Runs one sort at a time. Call step() 10 times a second.
+class SortServer
+{
+public:
+  explicit SortServer(rclcpp::Node::SharedPtr node)
+    : node_(node), camera_(std::make_shared<Camera>(node)),
+      tf_(std::make_shared<tf2_ros::Buffer>(node->get_clock())),
+      tf_listener_(*tf_, node, false),  // the main loop spins the node
+      pick_client_(rclcpp_action::create_client<PickAndPlace::Task>(node, "task_server"))
+  {
+    factory_.registerNodeType<FindNextBlock>("FindNextBlock", node_, camera_, tf_);
+    factory_.registerNodeType<PickAndPlace>("PickAndPlace", node_, pick_client_);
+    factory_.registerNodeType<CheckBlockGone>("CheckBlockGone", node_, camera_, sorted_, missed_);
+    factory_.registerNodeType<SkipBlock>("SkipBlock", node_);
+
+    server_ = rclcpp_action::create_server<SortTable>(
+        node_, "sort_table",
+        [this](const rclcpp_action::GoalUUID&, SortTable::Goal::ConstSharedPtr goal) { return onGoal(goal->color); },
+        [](const std::shared_ptr<GoalHandle>) { return rclcpp_action::CancelResponse::ACCEPT; },
+        [this](const std::shared_ptr<GoalHandle> goal_handle) { start(goal_handle); });
+  }
+
+  void step()
+  {
+    if (!goal_handle_) {
+      return;
+    }
+    if (goal_handle_->is_canceling()) {
+      tree_.haltTree();
+      finish("canceled", [this](auto result) { goal_handle_->canceled(result); });
+      return;
+    }
+    // Without these, every remaining block would look unpickable or already gone
+    const std::string missing = missingPart();
+    if (!missing.empty()) {
+      RCLCPP_ERROR(node_->get_logger(), "Lost %s, stopping the sort", missing.c_str());
+      tree_.haltTree();
+      finish("stopped", [this](auto result) { goal_handle_->abort(result); });
+      return;
+    }
+    if (tree_.tickOnce() != BT::NodeStatus::RUNNING) {
+      finish("finished", [this](auto result) { goal_handle_->succeed(result); });
+    }
+  }
+
+  // Stops the arm if the node is shut down in the middle of a sort
+  void shutdown()
+  {
+    if (goal_handle_) {
+      tree_.haltTree();
+      finish("stopped", [this](auto result) { goal_handle_->abort(result); });
+    }
+  }
+
+private:
+  using SortTable = arduinobot_msgs::action::SortTable;
+  using GoalHandle = rclcpp_action::ServerGoalHandle<SortTable>;
+
+  std::string missingPart() const
+  {
+    if (!pick_client_->action_server_is_ready()) {
+      return "task_server";
+    }
+    if (node_->count_publishers("/execute_task_solution/_action/status") == 0) {
+      return "MoveIt";
+    }
+    if (!camera_->isConnected()) {
+      return "color_detector";
+    }
+    if (!tf_->canTransform("base_link", "gripper_tcp", tf2::TimePointZero)) {
+      return "the gripper position on tf";
+    }
+    return "";
+  }
+
+  rclcpp_action::GoalResponse onGoal(const std::string& color)
+  {
+    static const std::vector<std::string> known = {"", "red", "blue", "green", "yellow"};
+    const std::string missing = missingPart();
+    if (goal_handle_) {
+      RCLCPP_WARN(node_->get_logger(), "Already sorting");
+    } else if (std::find(known.begin(), known.end(), color) == known.end()) {
+      RCLCPP_ERROR(node_->get_logger(), "Unknown color '%s'", color.c_str());
+    } else if (!missing.empty()) {
+      RCLCPP_ERROR(node_->get_logger(), "Can't sort without %s; launch the full stack first", missing.c_str());
+    } else {
+      return rclcpp_action::GoalResponse::ACCEPT_AND_EXECUTE;
+    }
+    return rclcpp_action::GoalResponse::REJECT;
+  }
+
+  void start(const std::shared_ptr<GoalHandle> goal_handle)
+  {
+    *sorted_ = 0;
+    *missed_ = 0;
+    blackboard_ = BT::Blackboard::create();
+    blackboard_->set("only_color", goal_handle->get_goal()->color);
+    blackboard_->set("skipped", Blocks{});
+    tree_ = factory_.createTreeFromText(kTreeXml, blackboard_);
+    goal_handle_ = goal_handle;
+  }
+
+  template <typename Report>
+  void finish(const char* how, const Report& report)
+  {
+    auto result = std::make_shared<SortTable::Result>();
+    result->sorted = *sorted_;
+    result->missed = *missed_;
+    result->skipped = blackboard_->get<Blocks>("skipped").size();
+    RCLCPP_INFO(node_->get_logger(), "Sort %s: %d sorted, %d missed picks, %d skipped", how, result->sorted,
+                result->missed, result->skipped);
+    report(result);
+    goal_handle_.reset();
+  }
+
+  rclcpp::Node::SharedPtr node_;
+  std::shared_ptr<Camera> camera_;
+  std::shared_ptr<tf2_ros::Buffer> tf_;
+  tf2_ros::TransformListener tf_listener_;
+  rclcpp_action::Client<PickAndPlace::Task>::SharedPtr pick_client_;
+  rclcpp_action::Server<SortTable>::SharedPtr server_;
+  std::shared_ptr<int> sorted_ = std::make_shared<int>(0);
+  std::shared_ptr<int> missed_ = std::make_shared<int>(0);
+  BT::BehaviorTreeFactory factory_;
+  BT::Blackboard::Ptr blackboard_;
+  BT::Tree tree_;
+  std::shared_ptr<GoalHandle> goal_handle_;  // empty when idle
+};
+
 static volatile std::sig_atomic_t stop_requested = 0;
 
 int main(int argc, char** argv)
@@ -308,82 +440,18 @@ int main(int argc, char** argv)
   std::signal(SIGINT, [](int) { stop_requested = 1; });
   std::signal(SIGTERM, [](int) { stop_requested = 1; });
 
-  auto node = std::make_shared<rclcpp::Node>("bt_sort_demo");
-  std::vector<std::string> colors = {"red", "blue", "green", "yellow"};
-  const auto args = rclcpp::remove_ros_arguments(argc, argv);
-  if (args.size() > 1) {
-    if (std::find(colors.begin(), colors.end(), args[1]) == colors.end()) {
-      RCLCPP_ERROR(node->get_logger(), "Unknown color '%s': use red, blue, green or yellow", args[1].c_str());
-      rclcpp::shutdown();
-      return 1;
-    }
-    colors = {args[1]};
-  }
-
-  auto client = rclcpp_action::create_client<PickAndPlace::Task>(node, "task_server");
-  auto camera = std::make_shared<Camera>(node, colors);
-  auto tf = std::make_shared<tf2_ros::Buffer>(node->get_clock());
-  tf2_ros::TransformListener tf_listener(*tf, node, false);  // the main loop spins the node
-  if (!client->wait_for_action_server(5s)) {
-    RCLCPP_ERROR(node->get_logger(), "task_server isn't running; launch the full stack first");
-    rclcpp::shutdown();
-    return 1;
-  }
-  // Connecting to the camera and tf topics takes a moment too
-  const auto gripper_known = [&] { return tf->canTransform("base_link", "gripper_tcp", tf2::TimePointZero); };
-  const auto deadline = std::chrono::steady_clock::now() + 5s;
-  while (!(camera->isConnected() && gripper_known()) && std::chrono::steady_clock::now() < deadline) {
-    rclcpp::spin_all(node, 50ms);
-    rclcpp::sleep_for(100ms);
-  }
-  if (!gripper_known()) {
-    RCLCPP_ERROR(node->get_logger(), "No gripper position on tf; launch the full stack first");
-    rclcpp::shutdown();
-    return 1;
-  }
-  if (!camera->isConnected()) {
-    RCLCPP_ERROR(node->get_logger(), "color_detector isn't running; launch the full stack first");
-    rclcpp::shutdown();
-    return 1;
-  }
-
-  auto sorted = std::make_shared<int>(0);
-  auto missed = std::make_shared<int>(0);
-  bool finished = false;
-  size_t skipped = 0;
+  auto node = std::make_shared<rclcpp::Node>("sort_server");
   {
-    BT::BehaviorTreeFactory factory;
-    factory.registerNodeType<FindNextBlock>("FindNextBlock", node, camera, tf);
-    factory.registerNodeType<PickAndPlace>("PickAndPlace", node, client);
-    factory.registerNodeType<CheckBlockGone>("CheckBlockGone", node, camera, sorted, missed);
-    factory.registerNodeType<SkipBlock>("SkipBlock", node);
-
-    auto blackboard = BT::Blackboard::create();
-    blackboard->set("skipped", Blocks{});
-    auto tree = factory.createTreeFromText(kTreeXml, blackboard);
-
-    // Tick the tree 10 times a second. spin_all handles every waiting message; spin_some
-    // takes one per topic, which falls behind the camera and shows the table as it was.
-    BT::NodeStatus status = BT::NodeStatus::RUNNING;
-    while (status == BT::NodeStatus::RUNNING && !stop_requested) {
-      // Without these, every remaining block would look unpickable or already gone
-      if (!client->action_server_is_ready() || !camera->isConnected()) {
-        RCLCPP_ERROR(node->get_logger(), "Lost task_server or color_detector, stopping");
-        break;
-      }
-      status = tree.tickOnce();
+    SortServer server(node);
+    while (!stop_requested) {
+      server.step();
+      // Handle every waiting message; spin_some takes one per topic, which falls behind
+      // the camera and shows the table as it was
       rclcpp::spin_all(node, 50ms);
-      tree.sleep(100ms);
+      rclcpp::sleep_for(100ms);
     }
-    finished = status != BT::NodeStatus::RUNNING;
-    if (!finished) {
-      tree.haltTree();
-    }
-    skipped = blackboard->get<Blocks>("skipped").size();
+    server.shutdown();
   }
-
-  RCLCPP_INFO(node->get_logger(), "Sort %s: %d sorted, %d missed picks, %zu skipped",
-              finished ? "finished" : "stopped", *sorted, *missed, skipped);
   rclcpp::shutdown();
-  return finished && skipped == 0 ? 0 : 1;
+  return 0;
 }

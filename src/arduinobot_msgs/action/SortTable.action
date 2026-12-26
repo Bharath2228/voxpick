@@ -1,0 +1,9 @@
+# Goal
+string color  # red, blue, green or yellow; empty sorts every color
+---
+# Result
+int32 sorted
+int32 missed   # picks that had to be repeated
+int32 skipped  # blocks given up on
+---
+# Feedback

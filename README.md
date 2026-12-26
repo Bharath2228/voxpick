@@ -188,7 +188,11 @@ voice) command into an actual pick-and-place sequence.
   function (`extract_target_color` in `command_interpreter.py`), so swapping
   in a real LLM later is a small, contained change if I ever want it.
 - **How it picks which block**: if several blocks match, it takes the one
-  nearest the gripper. "Sort" repeats that until no blocks are left.
+  nearest the gripper.
+- **How it sorts the table**: `sort_server` runs a
+  [Behavior Tree](https://www.behaviortree.dev/). After each pick it checks with
+  the camera that the block has left the table. If not, it tries again from the
+  block's new position, up to three times, then skips that block and carries on.
 - **How it actually moves a block**: `task_server` builds one
   [MoveIt Task Constructor](https://moveit.github.io/moveit_task_constructor/)
   (MTC) task: open gripper, approach, descend, close, lift, move above the
@@ -197,14 +201,15 @@ voice) command into an actual pick-and-place sequence.
   picked up rather than while holding it.
 - **What the fourth joint does**: the arm started with 3 joints, enough to reach
   a position but not to choose the gripper's angle there. `wrist_joint` adds
-  that pitch (negative tilts the gripper down). Picking doesn't use it yet: the
-  long moves solve IK for position only with the wrist held straight, because
-  the grasp and release heights are tuned for that, and the straight-line
-  descend and lift let the gripper tilt as it goes. `joint_4` and `joint_5` are
-  the gripper fingers.
+  that pitch (negative tilts the gripper down). A pick keeps the wrist straight
+  if it can and bends it, up to 50 degrees, if another block is in the way.
+  `joint_4` and `joint_5` are the gripper fingers.
+- **How it avoids the other blocks**: `task_server` adds every block the camera
+  has seen in the last minute to MoveIt's planning scene. If there is no clear
+  way in, it picks the block anyway and logs a warning.
 
-Two things it doesn't do yet: check whether a grasp actually worked, or tell
-MoveIt about the other blocks on the table, so it won't plan around them.
+Two limits: the camera check shows that a block left the table, not that it
+landed in the bin, and single picks ("pick up the red one") are not checked.
 
 The pick-and-place speed is set by `kVelocityScale` and `kAccelerationScale`
 at the top of `task_server.cpp`, as fractions of the limits in
@@ -219,6 +224,10 @@ Sort the whole table, or just one color:
 ```bash
 ros2 topic pub --once /voice_command std_msgs/msg/String "{data: 'sort'}"
 ros2 topic pub --once /voice_command std_msgs/msg/String "{data: 'sort out the red blocks'}"
+```
+Stop a sort (if the arm is holding a block, it drops it at the next pick):
+```bash
+ros2 topic pub --once /voice_command std_msgs/msg/String "{data: 'stop'}"
 ```
 Or, with the Alexa skill wired up, just ask it: "pick up the blue one," "grab
 the red block," etc. — the skill now has a `PickColorIntent` with a `color`
