@@ -15,6 +15,7 @@ find_package(moveit_ros_planning_interface REQUIRED)
 find_package(moveit_task_constructor_core REQUIRED)
 find_package(behaviortree_cpp REQUIRED)
 find_package(geometry_msgs REQUIRED)
+find_package(tf2_ros REQUIRED)
 
 
 add_library(task_server SHARED src/task_server.cpp)
@@ -54,10 +55,20 @@ ament_target_dependencies(bt_pick_demo
   "rclcpp"
   "rclcpp_action")
 
+add_executable(bt_sort_demo src/bt_sort_demo.cpp)
+ament_target_dependencies(bt_sort_demo
+  "arduinobot_msgs"
+  "behaviortree_cpp"
+  "geometry_msgs"
+  "rclcpp"
+  "rclcpp_action"
+  "tf2_ros")
+
 install(TARGETS
   mtc_demo
   bt_demo
   bt_pick_demo
+  bt_sort_demo
   DESTINATION lib/${PROJECT_NAME}
 )
 
