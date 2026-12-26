@@ -48,10 +48,10 @@ namespace arduinobot_remote
 constexpr double kVelocityScale = 0.15;
 constexpr double kAccelerationScale = 0.3;
 
-// The fingers close to 0.102 rad when nothing is between them; a block stops them at 0.126
-// or more
-constexpr double kFingersClosed = 0.102;
-constexpr double kFingersHolding = 0.115;
+// The fingers close to 0.02 rad when nothing is between them; the thinnest product (6 cm)
+// stops them at 0.088
+constexpr double kFingersClosed = 0.02;
+constexpr double kFingersHolding = 0.035;
 // After a missed pick, turn this far (rad) aside so the camera can see the block
 constexpr double kStepAside = 0.5;
 
@@ -61,6 +61,14 @@ constexpr double kWristTolerance = 0.02;
 // Gripper tilts to try when a neighboring block is in the way of a straight wrist
 // (degrees, negative = down), in order
 constexpr double kTilts[] = {-20.0, -30.0, -40.0, -50.0};
+
+// Picking from above, with the gripper pointing straight down: gripper_tcp heights above
+// the top of the product (it grasps below the top)...
+constexpr double kAboveApproachHeights[] = {0.13, 0.10};  // the lower one for far products
+constexpr double kAboveGraspHeight = -0.045;
+constexpr double kAboveMinGrasp = 0.105;  // ...but at least this far above the table
+// The arm turns towards the product this far above the table, clear of everything on it
+constexpr double kAboveTurnHeight = 0.38;
 
 constexpr int kPlanAttempts = 3;
 
@@ -109,6 +117,7 @@ public:
 
     execute_client_ = rclcpp_action::create_client<ExecuteTaskSolution>(this, "execute_task_solution");
 
+    pick_from_above_ = this->declare_parameter<bool>("pick_from_above", false);
     this->declare_parameter<std::vector<double>>("table_size", {1.5, 1.5, 0.4});
     this->declare_parameter<std::vector<double>>("table_pose", {0.0, 1.5, 0.2});
 
@@ -185,6 +194,7 @@ private:
   std::vector<double> arm_joint_goal_, gripper_joint_goal_;
   std::map<std::string, std::vector<double>> drop_zone_poses_;
   double table_top_;
+  bool pick_from_above_;
   std::map<std::string, int> dropped_;  // blocks put in each bin so far
 
   // Wrist angles that closed on nothing at the block picked last
@@ -379,7 +389,7 @@ private:
     }
   }
 
-  // MTC's Cartesian goals also constrain orientation, which this 4-DOF arm can only
+  // MTC's Cartesian goals also constrain orientation, which this 5-DOF arm can only
   // partly choose, so solve position-only IK (position_only_ik in kinematics.yaml) and
   // plan to the resulting joint values. Position alone leaves the wrist free, and IK can
   // then tilt the gripper up over a bin, so hold the wrist straight (the grasp and release
@@ -399,7 +409,8 @@ private:
     // How far each joint may end up from where it starts here
     std::vector<double> max_offsets;
     for (const auto& joint : arm_group->getActiveJointModelNames()) {
-      max_offsets.push_back(joint == "wrist_joint" ? kWristTolerance : near.empty() ? M_PI : 1.0);
+      const bool holds_still = joint == "wrist_joint" || joint == "gripper_roll_joint";
+      max_offsets.push_back(holds_still ? kWristTolerance : near.empty() ? M_PI : 1.0);
     }
     if (!state.setFromIK(arm_group, pose, "gripper_tcp", max_offsets, 1.0)) {
       RCLCPP_ERROR(get_logger(), "No IK solution for position (%.3f, %.3f, %.3f)", x, y, z);
@@ -415,7 +426,8 @@ private:
 
   // IK for a position plus a gripper tilt. joint_2, joint_3 and wrist_joint turn about
   // parallel axes, so the tilt is their sum: 4 equations for 4 joints, solved with damped
-  // Newton steps from the elbow-up default pose.
+  // Newton steps from the elbow-up default pose. gripper_roll_joint turns the gripper about
+  // gripper_tcp, so it stays at 0 here.
   std::optional<std::map<std::string, double>> solveTiltedIK(double x, double y, double z, double tilt)
   {
     moveit::core::RobotState state(arm_move_group_->getRobotModel());
@@ -445,11 +457,11 @@ private:
       if (!state.getJacobian(arm_group, tcp, Eigen::Vector3d::Zero(), jacobian)) {
         return std::nullopt;
       }
-      Eigen::Matrix4d a;
+      Eigen::Matrix<double, 4, 5> a;
       a.topRows<3>() = jacobian.topRows<3>();
-      a.row(3) << 0.0, 1.0, 1.0, 1.0;
+      a.row(3) << 0.0, 1.0, 1.0, 1.0, 0.0;
       const Eigen::Matrix4d damped = a * a.transpose() + 1e-4 * Eigen::Matrix4d::Identity();
-      Eigen::Vector4d step = a.transpose() * damped.ldlt().solve(error);
+      Eigen::Matrix<double, 5, 1> step = a.transpose() * damped.ldlt().solve(error);
       if (step.norm() > 0.3) {
         step *= 0.3 / step.norm();
       }
@@ -461,23 +473,75 @@ private:
     return std::nullopt;
   }
 
+  // The poses for a pick from above. The arm first goes to ready, turns to turned, and only
+  // then moves over the product, so it can't push the product or its neighbors on the way.
+  struct PickFromAbove
+  {
+    std::map<std::string, double> ready, turned, approach, grasp;
+  };
+  // With close_along (an angle about z, rad), the gripper turns so its fingers close that way.
+  std::optional<PickFromAbove> solvePickFromAbove(double x, double y, double z, std::optional<double> close_along)
+  {
+    const double down = -M_PI / 2;
+    std::optional<std::map<std::string, double>> approach;
+    for (const double height : kAboveApproachHeights) {
+      if (!approach) {
+        approach = solveTiltedIK(x, y, z + height, down);
+      }
+    }
+    const auto grasp =
+        solveTiltedIK(x, y, std::max(z + kAboveGraspHeight, table_top_ + kAboveMinGrasp), down);
+    if (!approach || !grasp) {
+      RCLCPP_ERROR(get_logger(), "Can't reach (%.2f, %.2f, %.2f) from above", x, y, z);
+      return std::nullopt;
+    }
+    // Higher up the arm reaches less far, so it may have to turn closer to the robot
+    for (double reach = 1.0; reach > 0.5; reach -= 0.04) {
+      const auto turned = solveTiltedIK(x * reach, y * reach, table_top_ + kAboveTurnHeight, down);
+      if (turned) {
+        auto ready = *turned;
+        ready["joint_1"] = arm_move_group_->getCurrentState()->getVariablePosition("joint_1");
+        PickFromAbove pick{ready, *turned, *approach, *grasp};
+        if (close_along) {
+          // Pointing down and unturned, the fingers close along joint_1's angle. Half a turn
+          // makes no difference, so use the one within the joint's limits (-60 to 120 degrees).
+          const double middle = M_PI / 6;
+          const double roll =
+              middle + std::remainder(approach->at("joint_1") - *close_along - middle, M_PI);
+          for (auto* joints : {&pick.ready, &pick.turned, &pick.approach, &pick.grasp}) {
+            (*joints)["gripper_roll_joint"] = roll;
+          }
+        }
+        return pick;
+      }
+    }
+    return std::nullopt;
+  }
+
   // Adds the full pick-and-place sequence to the task; x, y, z is the middle of the block's
   // top face. The pick itself has alternatives:
-  // straight wrist first, then increasing tilts; MTC uses the first one that
+  // from above if pick_from_above is set, otherwise straight wrist first, then
+  // increasing tilts; MTC uses the first one that
   // plans without collisions and writes its name to chosen_pick.
   // Returns false if a target is unreachable.
-  bool buildPickAndPlace(mtc::Task& task, double x, double y, double z, const std::vector<double>& drop_pose,
+  bool buildPickAndPlace(mtc::Task& task, double x, double y, double z, std::optional<double> close_along,
+                         const std::vector<double>& drop_pose,
                          std::string& chosen_pick)
   {
     const auto above_bin_joints = solvePositionIK(drop_pose[0], drop_pose[1], drop_pose[2] + kAboveBinHeight);
     const auto release_joints = solvePositionIK(drop_pose[0], drop_pose[1], drop_pose[2] + kReleaseHeight);
-    const auto straight_approach = solvePositionIK(x, y, z + kApproachHeight);
+    const auto from_above = pick_from_above_ ? solvePickFromAbove(x, y, z, close_along) : std::nullopt;
+    const auto straight_approach =
+        pick_from_above_ ? std::nullopt : solvePositionIK(x, y, z + kApproachHeight);
     const double grasp_z = std::max(z + kGraspHeight, table_top_ + kMinGraspAboveTable);
     auto raised_joints = solvePositionIK(x, y, kRaisedZ);
     if (!raised_joints) {
       raised_joints = solvePositionIK(x, y, kLowerRaisedZ);
     }
-    if (!above_bin_joints || !release_joints || !straight_approach || !raised_joints) {
+    if (!raised_joints && from_above) {
+      raised_joints = from_above->turned;
+    }
+    if (!above_bin_joints || !release_joints || !raised_joints || (!straight_approach && !from_above)) {
       return false;
     }
 
@@ -529,6 +593,10 @@ private:
         return;  // it just missed this block, so try another wrist angle
       }
       auto pick = std::make_unique<mtc::SerialContainer>(name);
+      if (from_above) {
+        pick->add(move_to("get ready", free_motion, "arm", from_above->ready));
+        pick->add(move_to("turn", free_motion, "arm", from_above->turned));
+      }
       pick->add(move_to("approach", free_motion, "arm", approach));
       pick->add(move_to("descend", joint_interpolation, "arm", grasp));
       pick->add(move_to("close gripper", joint_interpolation, "gripper", gripper_closed));
@@ -537,7 +605,11 @@ private:
       add_pick(std::move(pick));
     };
 
-    const auto straight_grasp = solvePositionIK(x, y, grasp_z, *straight_approach);
+    if (from_above) {
+      add_pick_at("from above", from_above->approach, from_above->grasp);
+    }
+    const auto straight_grasp =
+        straight_approach ? solvePositionIK(x, y, grasp_z, *straight_approach) : std::nullopt;
     if (straight_grasp) {
       add_pick_at("straight wrist", *straight_approach, *straight_grasp);
     }
@@ -546,6 +618,9 @@ private:
         straight_grasp ? straight_grasp->at("joint_2") + straight_grasp->at("joint_3") + straight_grasp->at("wrist_joint")
                        : 0.0;
     for (const double degrees : kTilts) {
+      if (from_above) {
+        break;
+      }
       const double tilt = degrees * M_PI / 180.0;
       if (tilt >= straight_tilt) {
         continue;
@@ -673,6 +748,14 @@ private:
     waitForStart(solution);
     ExecuteTaskSolution::Goal goal;
     goal.solution = solution;
+    // Leave out the steps without a movement: move_group can crash when the first step ends
+    // before it has finished setting up (none of the steps here change the planning scene)
+    auto& steps = goal.solution.sub_trajectory;
+    steps.erase(std::remove_if(steps.begin(), steps.end(),
+                               [](const auto& step) {
+                                 return step.trajectory.joint_trajectory.points.empty();
+                               }),
+                steps.end());
 
     const auto goal_future = execute_client_->async_send_goal(goal);
     if (!waitForMoveGroup(goal_future)) {
@@ -734,6 +817,10 @@ private:
     double x = target_x[nearest_index];
     double y = target_y[nearest_index];
     double z = target_z[nearest_index];
+    const auto& target_angle = goal_handle->get_goal()->target_angle;
+    const auto close_along = nearest_index < target_angle.size()
+                                 ? std::optional<double>(target_angle[nearest_index])
+                                 : std::nullopt;
 
     auto result = std::make_shared<arduinobot_msgs::action::ArduinobotTask::Result>();
     result->success = false;
@@ -762,7 +849,7 @@ private:
       task->stages()->setName("pick and place");
       task->setRobotModel(arm_move_group_->getRobotModel());
       try {
-        if (buildPickAndPlace(*task, x, y, z, drop_pose, chosen_pick) && task->plan(1)) {
+        if (buildPickAndPlace(*task, x, y, z, close_along, drop_pose, chosen_pick) && task->plan(1)) {
           return task;
         }
       } catch (const mtc::InitStageException& e) {

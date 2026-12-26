@@ -3,6 +3,7 @@ from launch import LaunchDescription
 from launch.actions import DeclareLaunchArgument
 from launch.substitutions import LaunchConfiguration
 from launch_ros.actions import Node
+from launch_ros.parameter_descriptions import ParameterFile
 from moveit_configs_utils import MoveItConfigsBuilder
 from ament_index_python.packages import get_package_share_directory
 
@@ -14,6 +15,18 @@ def generate_launch_description():
         default_value="True"
     )
     is_sim = LaunchConfiguration("is_sim")
+
+    # The table differs between the two Gazebo worlds
+    scene_arg = DeclareLaunchArgument(
+        "scene",
+        default_value="blocks",
+        choices=["blocks", "order"],
+        description="blocks for the block world, order for order_world.sdf"
+    )
+    scene_params = [
+        get_package_share_directory("arduinobot_remote"),
+        "/config/scene_", LaunchConfiguration("scene"), ".yaml"
+    ]
 
     moveit_config = (
         MoveItConfigsBuilder("arduinobot", package_name="arduinobot_moveit")
@@ -40,6 +53,7 @@ def generate_launch_description():
         parameters=[
             moveit_config.to_dict(),
             task_server_params,
+            ParameterFile(scene_params),
             {"use_sim_time": is_sim}
         ],
     )
@@ -60,7 +74,7 @@ def generate_launch_description():
     color_detector_node = Node(
         package="arduinobot_vision",
         executable="color_detector",
-        parameters=[color_detector_params, {"use_sim_time": is_sim}],
+        parameters=[color_detector_params, ParameterFile(scene_params), {"use_sim_time": is_sim}],
         # cv_bridge is built against the system NumPy 1.x, so ignore any newer
         # NumPy/OpenCV installed with pip in ~/.local
         additional_env={"PYTHONNOUSERSITE": "1"},
@@ -80,6 +94,7 @@ def generate_launch_description():
 
     return LaunchDescription([
         is_sim_arg,
+        scene_arg,
         task_server_node,
         alexa_interface_node,
         color_detector_node,

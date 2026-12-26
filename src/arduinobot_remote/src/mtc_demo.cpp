@@ -25,7 +25,7 @@ constexpr double kAccelerationScale = 0.1;
 // How far (rad) the wrist may bend from straight in the solved IK targets
 constexpr double kWristTolerance = 0.02;
 
-// MTC's Cartesian goals also constrain orientation, which this 4-DOF arm can only
+// MTC's Cartesian goals also constrain orientation, which this 5-DOF arm can only
 // partly choose, so solve position-only IK (position_only_ik in kinematics.yaml) and
 // plan to the resulting joint values. Position alone leaves the wrist free, and IK can
 // then tilt the gripper up over a bin, so hold the wrist straight (the grasp and release
@@ -43,7 +43,7 @@ std::optional<std::map<std::string, double>> solvePositionIK(
   // How far each joint may end up from its default (0) position
   std::vector<double> max_offsets;
   for (const auto& joint : arm_group->getActiveJointModelNames()) {
-    max_offsets.push_back(joint == "wrist_joint" ? kWristTolerance : M_PI);
+    max_offsets.push_back(joint == "wrist_joint" || joint == "gripper_roll_joint" ? kWristTolerance : M_PI);
   }
   if (!state.setFromIK(arm_group, pose, "gripper_tcp", max_offsets, 1.0)) {
     return std::nullopt;

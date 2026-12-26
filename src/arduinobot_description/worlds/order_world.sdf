@@ -54,34 +54,34 @@
              floor, as in MoveIt; only the looks have legs. -->
         <model name="table">
             <static>true</static>
-            <pose>0 1.5 0.2 0 0 0</pose>
+            <pose>0 1.1 0.2 0 0 0</pose>
             <link name="link">
                 <collision name="collision">
                     <pose>0 0 0 0 0 0</pose>
-                    <geometry><box><size>1.5 1.5 0.4</size></box></geometry>
+                    <geometry><box><size>1.5 1.2 0.4</size></box></geometry>
                 </collision>
                 <visual name="top">
                     <pose>0 0 0.18 0 0 0</pose>
-                    <geometry><box><size>1.5 1.5 0.04</size></box></geometry>
+                    <geometry><box><size>1.5 1.2 0.04</size></box></geometry>
                     <material><ambient>1 1 1 1</ambient><diffuse>1 1 1 1</diffuse><pbr><metal><albedo_map>model://arduinobot_description/worlds/textures/wood.jpg</albedo_map><roughness>0.6</roughness><metalness>0.0</metalness></metal></pbr></material>
                 </visual>
                 <visual name="leg_0">
-                    <pose>-0.7 -0.7 -0.02 0 0 0</pose>
+                    <pose>-0.7 -0.55 -0.02 0 0 0</pose>
                     <geometry><box><size>0.06 0.06 0.36</size></box></geometry>
                     <material><ambient>0.12 0.12 0.13 1</ambient><diffuse>0.12 0.12 0.13 1</diffuse><specular>0.3 0.3 0.3 1</specular></material>
                 </visual>
                 <visual name="leg_1">
-                    <pose>0.7 -0.7 -0.02 0 0 0</pose>
+                    <pose>0.7 -0.55 -0.02 0 0 0</pose>
                     <geometry><box><size>0.06 0.06 0.36</size></box></geometry>
                     <material><ambient>0.12 0.12 0.13 1</ambient><diffuse>0.12 0.12 0.13 1</diffuse><specular>0.3 0.3 0.3 1</specular></material>
                 </visual>
                 <visual name="leg_2">
-                    <pose>-0.7 0.7 -0.02 0 0 0</pose>
+                    <pose>-0.7 0.55 -0.02 0 0 0</pose>
                     <geometry><box><size>0.06 0.06 0.36</size></box></geometry>
                     <material><ambient>0.12 0.12 0.13 1</ambient><diffuse>0.12 0.12 0.13 1</diffuse><specular>0.3 0.3 0.3 1</specular></material>
                 </visual>
                 <visual name="leg_3">
-                    <pose>0.7 0.7 -0.02 0 0 0</pose>
+                    <pose>0.7 0.55 -0.02 0 0 0</pose>
                     <geometry><box><size>0.06 0.06 0.36</size></box></geometry>
                     <material><ambient>0.12 0.12 0.13 1</ambient><diffuse>0.12 0.12 0.13 1</diffuse><specular>0.3 0.3 0.3 1</specular></material>
                 </visual>
@@ -165,62 +165,62 @@
         <include>
             <uri>model://arduinobot_description/models/coffee_jar</uri>
             <name>coffee_jar_1</name>
-            <pose>-0.194 1.136 0.401 0 0 0.119</pose>
+            <pose>-0.194 0.786 0.401 0 0 0.119</pose>
         </include>
         <include>
             <uri>model://arduinobot_description/models/coffee_can</uri>
             <name>coffee_can_1</name>
-            <pose>0.166 1.065 0.401 0 0 2.144</pose>
+            <pose>0.166 0.715 0.401 0 0 2.144</pose>
         </include>
         <include>
             <uri>model://arduinobot_description/models/tea_box</uri>
             <name>tea_box_1</name>
-            <pose>0.039 1.329 0.401 0 0 1.586</pose>
+            <pose>0.039 0.979 0.401 0 0 1.586</pose>
         </include>
         <include>
             <uri>model://arduinobot_description/models/tea_box</uri>
             <name>tea_box_2</name>
-            <pose>-0.486 1.457 0.401 0 0 1.913</pose>
+            <pose>-0.486 1.107 0.401 0 0 1.913</pose>
         </include>
         <include>
             <uri>model://arduinobot_description/models/coffee_can</uri>
             <name>coffee_can_2</name>
-            <pose>0.492 1.519 0.401 0 0 -1.370</pose>
+            <pose>0.492 1.169 0.401 0 0 -1.370</pose>
         </include>
         <include>
             <uri>model://arduinobot_description/models/chocolate_powder</uri>
             <name>chocolate_powder_1</name>
-            <pose>-0.114 1.879 0.401 0 0 1.600</pose>
+            <pose>-0.114 1.460 0.401 0 0 1.600</pose>
         </include>
         <include>
             <uri>model://arduinobot_description/models/tea_box</uri>
             <name>tea_box_3</name>
-            <pose>-0.499 1.773 0.401 0 0 1.820</pose>
+            <pose>-0.499 1.380 0.401 0 0 1.820</pose>
         </include>
         <include>
             <uri>model://arduinobot_description/models/coffee_jar</uri>
             <name>coffee_jar_2</name>
-            <pose>-0.204 1.527 0.401 0 0 0.128</pose>
+            <pose>-0.204 1.177 0.401 0 0 0.128</pose>
         </include>
         <include>
             <uri>model://arduinobot_description/models/chocolate_powder</uri>
             <name>chocolate_powder_2</name>
-            <pose>0.423 1.862 0.401 0 0 1.307</pose>
+            <pose>0.423 1.420 0.401 0 0 1.307</pose>
         </include>
         <include>
             <uri>model://arduinobot_description/models/coffee_can</uri>
             <name>coffee_can_3</name>
-            <pose>-0.492 1.000 0.401 0 0 -0.340</pose>
+            <pose>-0.492 0.650 0.401 0 0 -0.340</pose>
         </include>
         <include>
             <uri>model://arduinobot_description/models/coffee_jar</uri>
             <name>coffee_jar_3</name>
-            <pose>0.437 1.139 0.401 0 0 -0.395</pose>
+            <pose>0.437 0.789 0.401 0 0 -0.395</pose>
         </include>
         <include>
             <uri>model://arduinobot_description/models/chocolate_powder</uri>
             <name>chocolate_powder_3</name>
-            <pose>0.227 1.572 0.401 0 0 1.483</pose>
+            <pose>0.227 1.222 0.401 0 0 1.483</pose>
         </include>
     </world>
 </sdf>
