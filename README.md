@@ -183,6 +183,10 @@ voice) command into an actual pick-and-place sequence.
   `camera_info`. `tf2` turns that line from the camera's frame into the robot's,
   and the block is where it crosses block height. If the camera moves, only its
   pose in the URDF has to change.
+- **How it measures height**: the overhead camera also gives depth, and
+  `color_detector` publishes the middle and height of each block's top face on
+  `/measured_objects/<color>`. Picking doesn't use this yet; it still assumes
+  every block sits flat on the table.
 - **How it decides what you asked for**: a small keyword/synonym matcher, on
   purpose not a paid LLM call — Claude Pro (the chat subscription) and the
   Anthropic API are separate products with separate billing, and I didn't

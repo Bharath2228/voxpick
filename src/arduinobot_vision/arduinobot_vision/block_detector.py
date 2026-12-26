@@ -23,15 +23,16 @@ class BlockDetector:
         self.min_contour_area = min_contour_area
         self.max_contour_area = max_contour_area
 
-    def find_centroids(self, hsv, lower, upper):
+    def find_contours(self, hsv, lower, upper):
         mask = cv2.inRange(hsv, lower, upper)
         contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
 
+        return [contour for contour in contours
+                if self.min_contour_area <= cv2.contourArea(contour) <= self.max_contour_area]
+
+    def find_centroids(self, hsv, lower, upper):
         centroids = []
-        for contour in contours:
-            area = cv2.contourArea(contour)
-            if area < self.min_contour_area or area > self.max_contour_area:
-                continue
+        for contour in self.find_contours(hsv, lower, upper):
             moments = cv2.moments(contour)
             if moments['m00'] == 0:
                 continue
@@ -53,6 +54,43 @@ class BlockDetector:
             'green': green_centroids,
             'yellow': yellow_centroids,
         }
+
+    def detect_contours(self, hsv):
+        return {
+            'red': [contour for limits in self.red_ranges
+                    for contour in self.find_contours(hsv, *limits)],
+            'blue': self.find_contours(hsv, *self.blue_range),
+            'green': self.find_contours(hsv, *self.green_range),
+            'yellow': self.find_contours(hsv, *self.yellow_range),
+        }
+
+    @staticmethod
+    def measure_top(contour, depth, k, rotation, camera_position):
+        """
+        Find the middle and height (x, y, z) of a block's top face, or None without depth.
+
+        depth is in meters along the camera's z axis. rotation and camera_position turn
+        camera coordinates into the robot's.
+        """
+        mask = np.zeros(depth.shape, dtype=np.uint8)
+        cv2.drawContours(mask, [contour], -1, 255, cv2.FILLED)
+        v, u = np.nonzero(mask)
+        z = depth[v, u]
+        good = np.isfinite(z) & (z > 0)
+        if not good.any():
+            return None
+        u, v, z = u[good], v[good], z[good]
+        x_ray, y_ray, _ = BlockDetector.pixel_to_ray(u, v, k)
+        points = np.stack([x_ray * z, y_ray * z, z], axis=1) @ np.asarray(rotation).T
+        points += np.asarray(camera_position)
+
+        # The outline also covers the sides of the block, which lie below the top. The
+        # highest points alone would read too high when the depth is noisy, so take the
+        # median of everything near them.
+        heights = points[:, 2]
+        near_top = heights > np.percentile(heights, 90) - 0.03
+        x, y, _ = points[near_top].mean(axis=0)
+        return float(x), float(y), float(np.median(heights[near_top]))
 
     @staticmethod
     def pixel_to_ray(u, v, k):

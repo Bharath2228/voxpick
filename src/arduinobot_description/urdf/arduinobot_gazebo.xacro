@@ -36,11 +36,12 @@
     </gazebo>
 
     <gazebo reference="top_camera">
-        <sensor type="camera" name="top_camera_sensor">
+        <!-- Publishes image, depth_image and camera_info under its topic -->
+        <sensor type="rgbd_camera" name="top_camera_sensor">
             <always_on>true</always_on>
             <visualize>true</visualize>
             <update_rate>10</update_rate>
-            <topic>arduinobot/top_camera/image</topic>
+            <topic>arduinobot/top_camera</topic>
             <gz_frame_id>top_camera_optical_frame</gz_frame_id>
             <camera>
                 <horizontal_fov>1.9</horizontal_fov>

@@ -2,6 +2,7 @@ from arduinobot_vision.block_detector import BlockDetector
 import cv2
 from cv_bridge import CvBridge
 from geometry_msgs.msg import PointStamped
+from message_filters import Subscriber, TimeSynchronizer
 import numpy as np
 import rclpy
 from rclpy.node import Node
@@ -84,30 +85,77 @@ class ColorDetector(Node):
             'yellow': self.yellow_pub,
         }
 
+        # Where the depth camera sees the top of each block. Nothing uses this for picking yet.
+        self.measured_pubs = {
+            color: self.create_publisher(PointStamped, f'/measured_objects/{color}', 10)
+            for color in self.publishers_by_color
+        }
+        self.depth_sync = TimeSynchronizer([
+            Subscriber(self, Image, '/arduinobot/top_camera/image'),
+            Subscriber(self, Image, '/arduinobot/top_camera/depth_image'),
+        ], 5)
+        self.depth_sync.registerCallback(self.depth_callback)
+
     def camera_info_callback(self, msg):
         self.camera_matrix = msg.k
 
-    def pixel_to_base(self, u, v, camera_to_base):
-        """Position in base_link of a block seen at pixel (u, v)."""
-        def to_base(x, y, z):
-            point = PointStamped()
-            point.point.x, point.point.y, point.point.z = x, y, z
-            moved = do_transform_point(point, camera_to_base).point
-            return moved.x, moved.y, moved.z
-
-        ray = self.detector.pixel_to_ray(u, v, self.camera_matrix)
-        return self.detector.point_at_height(
-            to_base(0.0, 0.0, 0.0), to_base(*ray), self.block_height)
-
-    def image_callback(self, msg):
+    def camera_to_base(self, frame_id):
+        """Transform from the camera to base_link, or None if the camera isn't ready."""
         if self.camera_matrix is None:
             self.get_logger().warn('No camera_info yet', throttle_duration_sec=5.0)
-            return
+            return None
         try:
-            camera_to_base = self.tf_buffer.lookup_transform(
-                'base_link', msg.header.frame_id, rclpy.time.Time())
+            return self.tf_buffer.lookup_transform('base_link', frame_id, rclpy.time.Time())
         except TransformException as error:
             self.get_logger().warn(f'No camera position yet: {error}', throttle_duration_sec=5.0)
+            return None
+
+    @staticmethod
+    def transform(transform, x, y, z):
+        point = PointStamped()
+        point.point.x, point.point.y, point.point.z = x, y, z
+        moved = do_transform_point(point, transform).point
+        return moved.x, moved.y, moved.z
+
+    def pixel_to_base(self, u, v, camera_to_base):
+        """Position in base_link of a block seen at pixel (u, v)."""
+        ray = self.detector.pixel_to_ray(u, v, self.camera_matrix)
+        return self.detector.point_at_height(
+            self.transform(camera_to_base, 0.0, 0.0, 0.0),
+            self.transform(camera_to_base, *ray), self.block_height)
+
+    def depth_callback(self, image_msg, depth_msg):
+        camera_to_base = self.camera_to_base(image_msg.header.frame_id)
+        if camera_to_base is None:
+            return
+        hsv = cv2.cvtColor(
+            self.bridge.imgmsg_to_cv2(image_msg, desired_encoding='bgr8'), cv2.COLOR_BGR2HSV)
+        depth = self.bridge.imgmsg_to_cv2(depth_msg, desired_encoding='32FC1')
+        position = np.array(self.transform(camera_to_base, 0.0, 0.0, 0.0))
+        axes = [np.array(self.transform(camera_to_base, *axis)) - position
+                for axis in ((1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, 0.0, 1.0))]
+        rotation = np.stack(axes, axis=1)
+
+        for color, contours in self.detector.detect_contours(hsv).items():
+            for contour in contours:
+                top = self.detector.measure_top(
+                    contour, depth, self.camera_matrix, rotation, position)
+                if top is None or not self.on_table(top[0], top[1]):
+                    continue
+                point = PointStamped()
+                point.header.stamp = image_msg.header.stamp
+                point.header.frame_id = 'base_link'
+                point.point.x, point.point.y, point.point.z = top
+                self.measured_pubs[color].publish(point)
+
+    def on_table(self, x, y):
+        x_min, x_max = self.table_x_bounds
+        y_min, y_max = self.table_y_bounds
+        return x_min <= x <= x_max and y_min <= y <= y_max
+
+    def image_callback(self, msg):
+        camera_to_base = self.camera_to_base(msg.header.frame_id)
+        if camera_to_base is None:
             return
 
         frame = self.bridge.imgmsg_to_cv2(msg, desired_encoding='bgr8')
@@ -115,8 +163,6 @@ class ColorDetector(Node):
 
         centroids_by_color = self.detector.detect_colors(hsv)
         block_height = self.block_height
-        x_min, x_max = self.table_x_bounds
-        y_min, y_max = self.table_y_bounds
 
         for color, centroids in centroids_by_color.items():
             for centroid in centroids:
@@ -124,7 +170,7 @@ class ColorDetector(Node):
                 if position is None:
                     continue
                 wx, wy = position
-                if not (x_min <= wx <= x_max and y_min <= wy <= y_max):
+                if not self.on_table(wx, wy):
                     continue
                 point = PointStamped()
                 point.header.stamp = self.get_clock().now().to_msg()

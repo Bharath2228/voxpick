@@ -97,6 +97,7 @@ def generate_launch_description():
             "/clock@rosgraph_msgs/msg/Clock[gz.msgs.Clock",
             "/arduinobot/camera/image@sensor_msgs/msg/Image[gz.msgs.Image",
             "/arduinobot/top_camera/image@sensor_msgs/msg/Image[gz.msgs.Image",
+            "/arduinobot/top_camera/depth_image@sensor_msgs/msg/Image[gz.msgs.Image",
             "/arduinobot/top_camera/camera_info@sensor_msgs/msg/CameraInfo[gz.msgs.CameraInfo"
         ]
     )
