@@ -232,7 +232,8 @@ ros2 topic pub --once /voice_command std_msgs/msg/String "{data: 'stop'}"
 Or, with the Alexa skill wired up, just ask it: "pick up the blue one," "grab
 the red block," etc. — the skill now has a `PickColorIntent` with a `color`
 slot (built on `AMAZON.Color`) feeding into the exact same text pipeline, and
-a `SortIntent` with an optional color.
+a `SortIntent` with an optional color. `AMAZON.StopIntent`,
+`AMAZON.CancelIntent` or a custom `StopIntent` stops a pick or a sort.
 
 ### MTC demo
 

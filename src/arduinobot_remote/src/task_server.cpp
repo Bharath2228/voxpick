@@ -27,6 +27,7 @@
 #include <mutex>
 #include <thread>
 #include <cmath>
+#include <atomic>
 #include <functional>
 #include <future>
 #include <limits>
@@ -179,6 +180,15 @@ private:
   std::mutex seen_blocks_mutex_;
   std::vector<SeenBlock> seen_blocks_;
   std::string carried_color_;  // color being picked right now, empty when idle
+  std::atomic<int> running_picks_{ 0 };
+  std::atomic<std::chrono::steady_clock::time_point> last_pick_end_{ std::chrono::steady_clock::time_point{} };
+
+  // Also true for a second after a pick, so nothing slips in between the picks of a sort
+  bool pickingNow() const
+  {
+    return running_picks_ > 0 || (last_pick_end_.load() != std::chrono::steady_clock::time_point{} &&
+                                  std::chrono::steady_clock::now() - last_pick_end_.load() < std::chrono::seconds(1));
+  }
 
   rclcpp_action::GoalResponse goalCallback(
       const rclcpp_action::GoalUUID& uuid,
@@ -186,6 +196,11 @@ private:
   {
     RCLCPP_INFO(get_logger(), "Received goal request with task_number %d", goal->task_number);
     (void)uuid;
+    // A fixed pose would take the arm away in the middle of the pick
+    if (goal->task_number != 3 && pickingNow()) {
+      RCLCPP_WARN(get_logger(), "Busy picking, ignoring task_number %d", goal->task_number);
+      return rclcpp_action::GoalResponse::REJECT;
+    }
     return rclcpp_action::GoalResponse::ACCEPT_AND_EXECUTE;
   }
 
@@ -206,6 +221,9 @@ private:
   void acceptedCallback(
       const std::shared_ptr<rclcpp_action::ServerGoalHandle<arduinobot_msgs::action::ArduinobotTask>> goal_handle)
   {
+    if (goal_handle->get_goal()->task_number == 3) {
+      ++running_picks_;
+    }
     // this needs to return quickly to avoid blocking the executor, so spin up a new thread
     std::thread{ std::bind(&TaskServer::execute, this, _1), goal_handle }.detach();
   }
@@ -672,6 +690,8 @@ private:
     }
     if (goal_handle->get_goal()->task_number == 3) {
         executeDynamicPick(goal_handle);
+        last_pick_end_ = std::chrono::steady_clock::now();
+        --running_picks_;
         return;
     }
 

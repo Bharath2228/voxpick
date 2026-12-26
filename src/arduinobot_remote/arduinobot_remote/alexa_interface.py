@@ -159,6 +159,28 @@ class SortIntentHandler(AbstractRequestHandler):
         return handler_input.response_builder.response
 
 
+class StopIntentHandler(AbstractRequestHandler):
+    def can_handle(self, handler_input):
+        # type: (HandlerInput) -> bool
+        return (is_intent_name("AMAZON.StopIntent")(handler_input)
+                or is_intent_name("StopIntent")(handler_input)
+                or is_intent_name("AMAZON.CancelIntent")(handler_input))
+
+    def handle(self, handler_input):
+        # type: (HandlerInput) -> Response
+        speech_text = "Ok, stopping"
+
+        handler_input.response_builder.speak(speech_text).set_card(
+            SimpleCard("Stop", speech_text)).set_should_end_session(
+            True)
+
+        msg = String()
+        msg.data = "stop"
+        voice_command_pub.publish(msg)
+
+        return handler_input.response_builder.response
+
+
 class AllExceptionHandler(AbstractExceptionHandler):
 
     def can_handle(self, handler_input, exception):
@@ -181,6 +203,7 @@ skill_builder.add_request_handler(WakeIntentHandler())
 skill_builder.add_request_handler(PickColorIntentHandler())
 skill_builder.add_exception_handler(AllExceptionHandler())
 skill_builder.add_request_handler(SortIntentHandler())
+skill_builder.add_request_handler(StopIntentHandler())
 
 skill_adapter = SkillAdapter(
     skill=skill_builder.create(), skill_id=ALEXA_SKILL_ID, app=app)
