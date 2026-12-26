@@ -13,6 +13,7 @@ find_package(rclcpp_components REQUIRED)
 find_package(arduinobot_msgs REQUIRED)
 find_package(moveit_ros_planning_interface REQUIRED)
 find_package(moveit_task_constructor_core REQUIRED)
+find_package(behaviortree_cpp REQUIRED)
 
 
 add_library(task_server SHARED src/task_server.cpp)
@@ -39,8 +40,13 @@ ament_target_dependencies(mtc_demo
   "moveit_task_constructor_core")
 
 
-  install(TARGETS
+add_executable(bt_demo src/bt_demo.cpp)
+ament_target_dependencies(bt_demo
+  "behaviortree_cpp")
+
+install(TARGETS
   mtc_demo
+  bt_demo
   DESTINATION lib/${PROJECT_NAME}
 )
 
