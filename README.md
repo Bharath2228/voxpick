@@ -15,7 +15,9 @@ joint angles on cue.
 
 So I added a camera, taught it to find colored blocks, and wired that into
 the same voice interface — the arm now picks up whichever block you actually
-ask for, wherever it currently is, instead of reaching for a memorized spot.
+ask for, wherever it currently is, and drops it in the bin of the same color,
+instead of reaching for a memorized spot. Say "sort" and it clears the whole
+table.
 Getting there took a lot more wrong turns than I expected going in: a camera
 sensor that turned out to look sideways instead of down, a MoveIt planner
 that happily planned the arm straight through a table because nobody ever
@@ -34,9 +36,9 @@ planned beyond what's in this repo today.
 | `arduinobot_description` | URDF/xacro robot description, meshes, Gazebo sensors (cameras), and `ros2_control` hardware interface. |
 | `arduinobot_controller` | Launch files and configuration for spawning `ros2_control` controllers (joint state broadcaster, arm, gripper). |
 | `arduinobot_moveit` | MoveIt configuration for motion planning. |
-| `arduinobot_msgs` | Custom action/message definitions (e.g. `ArduinobotTask`, now carrying a target XYZ for dynamic picks). |
-| `arduinobot_remote` | Remote control interfaces: the Alexa skill backend, the task action server (fixed poses + dynamic pick sequence), and the text command interpreter. |
-| `arduinobot_vision` | Camera-based color detection — finds the red/blue blocks and publishes their real-world positions. |
+| `arduinobot_msgs` | Custom action/message definitions (e.g. `ArduinobotTask`, carrying the detected blocks' positions and colors for dynamic picks). |
+| `arduinobot_remote` | Remote control interfaces: the Alexa skill backend, the task action server (fixed poses + MoveIt Task Constructor pick and place), the text command interpreter, and a standalone `mtc_demo`. |
+| `arduinobot_vision` | Camera-based color detection — finds the red, blue, green and yellow blocks and publishes their real-world positions. |
 | `arduinobot_cpp_examples` | Example C++ nodes. |
 
 ## Prerequisites
@@ -44,6 +46,7 @@ planned beyond what's in this repo today.
 - ROS 2 (Humble or newer — tested on Jazzy)
 - Gazebo / Ignition Gazebo, matching your ROS distro
 - MoveIt 2
+- MoveIt Task Constructor (installed by the `rosdep install` step below)
 - Python 3 with `pip`
 - `python3-opencv` and `cv_bridge` (usually already pulled in by `rosdep
   install` below — needed by `arduinobot_vision` for color detection)
@@ -60,7 +63,7 @@ pip3 install flask --break-system-packages
 ## Setup
 
 ```bash
-cd ~/Desktop/Bharath/coding/3-dof-bot
+cd 3-dof-bot   # the root of this repo
 rosdep install --from-paths src --ignore-src -r -y
 colcon build
 source install/setup.bash
@@ -168,9 +171,10 @@ own.
 
 ## Vision-grounded pick & place
 
-The robot isn't limited to the 3 fixed poses anymore. There's a table with a
-red and a blue block in front of it; a camera watches the workspace from
-above, `arduinobot_vision`'s `color_detector` node finds the blocks, and
+The robot isn't limited to the 3 fixed poses anymore. There's a table with 16
+blocks on it (4 each of red, blue, green and yellow) and one bin per color
+beside the robot. A camera watches the workspace from above,
+`arduinobot_vision`'s `color_detector` node finds the blocks, and
 `arduinobot_remote`'s `command_interpreter` node turns a plain-text (or
 voice) command into an actual pick-and-place sequence.
 
@@ -183,20 +187,51 @@ voice) command into an actual pick-and-place sequence.
   want every test run to cost money. The parsing is isolated into one
   function (`extract_target_color` in `command_interpreter.py`), so swapping
   in a real LLM later is a small, contained change if I ever want it.
-- **How it actually picks something up**: `task_server` runs a 5-stage
-  sequence — open gripper, move above the block, descend, close, lift —
-  using MoveIt Cartesian IK against the gripper's actual fingertip frame, not
-  a single blind move to the block's coordinates (an early version did that,
-  and it just rammed the block instead of grasping it).
+- **How it picks which block**: if several blocks match, it takes the one
+  nearest the gripper. "Sort" repeats that until no blocks are left.
+- **How it actually moves a block**: `task_server` builds one
+  [MoveIt Task Constructor](https://moveit.github.io/moveit_task_constructor/)
+  (MTC) task: open gripper, approach, descend, close, lift, move above the
+  matching bin, lower, release, return to base. The whole sequence is planned
+  before the arm moves, so an unreachable bin is caught before the block is
+  picked up rather than while holding it.
+- **How it copes with only 3 joints**: the arm can reach a position but can't
+  also choose the gripper's angle there. The long moves therefore solve IK for
+  position only and plan to the resulting joint angles, and the straight-line
+  descend and lift let the gripper tilt as it goes.
+
+Two things it doesn't do yet: check whether a grasp actually worked, or tell
+MoveIt about the other blocks on the table, so it won't plan around them.
+
+The pick-and-place speed is set by `kVelocityScale` and `kAccelerationScale`
+at the top of `task_server.cpp`, as fractions of the limits in
+`joint_limits.yaml`.
 
 Once the full stack is running (see below), try it with no Alexa setup needed
 at all:
 ```bash
-ros2 topic pub --once /voice_command std_msgs/msg/String "data: 'pick up the red one'"
+ros2 topic pub --once /voice_command std_msgs/msg/String "{data: 'pick up the red one'}"
+```
+Sort the whole table, or just one color:
+```bash
+ros2 topic pub --once /voice_command std_msgs/msg/String "{data: 'sort'}"
+ros2 topic pub --once /voice_command std_msgs/msg/String "{data: 'sort out the red blocks'}"
 ```
 Or, with the Alexa skill wired up, just ask it: "pick up the blue one," "grab
 the red block," etc. — the skill now has a `PickColorIntent` with a `color`
-slot (built on `AMAZON.Color`) feeding into the exact same text pipeline.
+slot (built on `AMAZON.Color`) feeding into the exact same text pipeline, and
+a `SortIntent` with an optional color.
+
+### MTC demo
+
+`mtc_demo` is the small standalone program I used to learn MTC before moving it
+into `task_server`. It always picks `red_block_1` from its starting position
+and drops it in the red bin. With the full stack running:
+```bash
+ros2 launch arduinobot_remote mtc_demo.launch.py
+```
+RViz's "Motion Planning Tasks" panel shows its stages, which helps when one of
+them fails to plan.
 
 ## Launching everything (recommended order)
 
@@ -209,7 +244,7 @@ ngrok http 5000
 
 **Terminal 2 — the ROS 2 stack:**
 ```bash
-cd ~/Desktop/Bharath/coding/3-dof-bot
+cd 3-dof-bot   # the root of this repo
 source install/setup.bash
 ros2 launch arduinobot_bringup simulated_robot.launch.py
 ```
@@ -227,7 +262,9 @@ Watch this terminal's output for a few seconds after launch:
   killed and relaunched — a `pip install` doesn't affect code already
   loaded in a running process.
 
-**Terminal 3 — test it:**
+**Terminal 3 — test it** (run `source install/setup.bash` here too):
+- For pick and place: send a text command to `/voice_command`, as shown in
+  "Vision-grounded pick & place" above.
 - For motion planning: use the RViz "Motion Planning" panel that comes up
   automatically (Plan, then Execute).
 - For the Alexa skill: either the **Alexa Simulator** in the Developer
@@ -314,3 +351,25 @@ Watch this terminal's output for a few seconds after launch:
   the visual gap between them shifts with the gripper's joint angle. Measure
   at the angle the gripper will actually be at during a real grasp, zoom in
   close before clicking, and expect to redo it at least once.
+
+- **A pick command does nothing and the log says `No detection yet for
+  <color>`** — the command arrived, but `color_detector` isn't running. If
+  its log says a module "compiled using NumPy 1.x cannot be run in NumPy
+  2.x", a `pip install` has put a newer NumPy or OpenCV in `~/.local`, which
+  `cv_bridge` can't use. `remote_interface.launch.py` already avoids this by
+  setting `PYTHONNOUSERSITE=1` for that node; set it yourself if you start
+  `color_detector` with `ros2 run`.
+
+- **MTC planning fails with `Unable to sample any valid states for goal
+  tree` or `min_fraction not met`** — usually the 3-DOF limitation above. Give
+  `MoveTo` joint values from position-only IK instead of a Cartesian target,
+  and raise `CartesianPrecision.rotational` for straight-line moves (the
+  default is only 0.01 rad).
+
+- **MTC plans but won't execute** — `move_group` needs the
+  `move_group/ExecuteTaskSolutionCapability` capability. It's set in
+  `moveit.launch.py` and comes from the
+  `moveit-task-constructor-capabilities` package.
+
+- **Build or launch errors after moving the workspace folder** — colcon
+  stores absolute paths in `build/` and `install/`. Delete both and rebuild.
