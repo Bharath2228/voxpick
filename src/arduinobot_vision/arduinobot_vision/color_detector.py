@@ -5,7 +5,10 @@ from geometry_msgs.msg import PointStamped
 import numpy as np
 import rclpy
 from rclpy.node import Node
-from sensor_msgs.msg import Image
+import rclpy.time
+from sensor_msgs.msg import CameraInfo, Image
+from tf2_geometry_msgs import do_transform_point
+from tf2_ros import Buffer, TransformException, TransformListener
 
 
 class ColorDetector(Node):
@@ -18,6 +21,12 @@ class ColorDetector(Node):
             self.image_callback,
             10
         )
+
+        self.camera_matrix = None
+        self.create_subscription(
+            CameraInfo, '/arduinobot/top_camera/camera_info', self.camera_info_callback, 10)
+        self.tf_buffer = Buffer()
+        self.tf_listener = TransformListener(self.tf_buffer, self)
 
         self.bridge = CvBridge()
 
@@ -36,12 +45,6 @@ class ColorDetector(Node):
         self.declare_parameter('green_range_high', [80, 255, 255])
         self.declare_parameter('yellow_range_low', [20, 100, 100])
         self.declare_parameter('yellow_range_high', [35, 255, 255])
-        self.declare_parameter('ref_u', 291)
-        self.declare_parameter('ref_v', 225)
-        self.declare_parameter('ref_x', 0.1)
-        self.declare_parameter('ref_y', 1.5)
-        self.declare_parameter('scale_x', -135.0)
-        self.declare_parameter('scale_y', -132.0)
         self.declare_parameter('block_height', 0.45)
         self.declare_parameter('min_contour_area', 50)
         self.declare_parameter('max_contour_area', 600)
@@ -70,12 +73,6 @@ class ColorDetector(Node):
                 np.array(self.get_parameter('yellow_range_low').value),
                 np.array(self.get_parameter('yellow_range_high').value)
             ),
-            ref_u=self.get_parameter('ref_u').value,
-            ref_v=self.get_parameter('ref_v').value,
-            ref_x=self.get_parameter('ref_x').value,
-            ref_y=self.get_parameter('ref_y').value,
-            scale_x=self.get_parameter('scale_x').value,
-            scale_y=self.get_parameter('scale_y').value,
             min_contour_area=self.get_parameter('min_contour_area').value,
             max_contour_area=self.get_parameter('max_contour_area').value,
         )
@@ -87,7 +84,32 @@ class ColorDetector(Node):
             'yellow': self.yellow_pub,
         }
 
+    def camera_info_callback(self, msg):
+        self.camera_matrix = msg.k
+
+    def pixel_to_base(self, u, v, camera_to_base):
+        """Position in base_link of a block seen at pixel (u, v)."""
+        def to_base(x, y, z):
+            point = PointStamped()
+            point.point.x, point.point.y, point.point.z = x, y, z
+            moved = do_transform_point(point, camera_to_base).point
+            return moved.x, moved.y, moved.z
+
+        ray = self.detector.pixel_to_ray(u, v, self.camera_matrix)
+        return self.detector.point_at_height(
+            to_base(0.0, 0.0, 0.0), to_base(*ray), self.block_height)
+
     def image_callback(self, msg):
+        if self.camera_matrix is None:
+            self.get_logger().warn('No camera_info yet', throttle_duration_sec=5.0)
+            return
+        try:
+            camera_to_base = self.tf_buffer.lookup_transform(
+                'base_link', msg.header.frame_id, rclpy.time.Time())
+        except TransformException as error:
+            self.get_logger().warn(f'No camera position yet: {error}', throttle_duration_sec=5.0)
+            return
+
         frame = self.bridge.imgmsg_to_cv2(msg, desired_encoding='bgr8')
         hsv = cv2.cvtColor(frame, cv2.COLOR_BGR2HSV)
 
@@ -98,7 +120,10 @@ class ColorDetector(Node):
 
         for color, centroids in centroids_by_color.items():
             for centroid in centroids:
-                wx, wy = self.detector.pixel_to_world(*centroid)
+                position = self.pixel_to_base(*centroid, camera_to_base)
+                if position is None:
+                    continue
+                wx, wy = position
                 if not (x_min <= wx <= x_max and y_min <= wy <= y_max):
                     continue
                 point = PointStamped()

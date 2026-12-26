@@ -179,8 +179,10 @@ beside the robot. A camera watches the workspace from above,
 voice) command into an actual pick-and-place sequence.
 
 - **How it finds the blocks**: HSV color thresholding on the overhead camera
-  feed, then a calibrated pixel-to-world mapping (measured by hand, not
-  computed analytically — turned out to matter more than expected).
+  feed. Each pixel becomes a line of sight, using the lens data from
+  `camera_info`. `tf2` turns that line from the camera's frame into the robot's,
+  and the block is where it crosses block height. If the camera moves, only its
+  pose in the URDF has to change.
 - **How it decides what you asked for**: a small keyword/synonym matcher, on
   purpose not a paid LLM call — Claude Pro (the chat subscription) and the
   Anthropic API are separate products with separate billing, and I didn't
