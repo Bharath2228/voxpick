@@ -2,7 +2,7 @@ from launch import LaunchDescription
 from launch_ros.actions import Node
 from launch_ros.parameter_descriptions import ParameterValue
 from launch.actions import DeclareLaunchArgument, SetEnvironmentVariable, IncludeLaunchDescription
-from launch.substitutions import Command, LaunchConfiguration
+from launch.substitutions import Command, LaunchConfiguration, PathJoinSubstitution
 from launch.launch_description_sources import PythonLaunchDescriptionSource
 
 import os
@@ -24,11 +24,17 @@ def generate_launch_description():
         description="Absolute path to the robot URDF/Xacro file"
     )
 
-    world_path = os.path.join(
+    world_arg = DeclareLaunchArgument(
+        name="world",
+        default_value="arduinobot_world.sdf",
+        description="World file from the worlds folder, e.g. order_world.sdf"
+    )
+
+    world_path = PathJoinSubstitution([
         arduinobot_description_dir,
         "worlds",
-        "arduinobot_world.sdf"
-    )
+        LaunchConfiguration("world")
+    ])
 
     gazebo_resource_path = SetEnvironmentVariable(
         name="GZ_SIM_RESOURCE_PATH",
@@ -42,9 +48,9 @@ def generate_launch_description():
     is_ignition = "True" if ros_distro == "humble" else "False"
 
     if ros_distro == "humble":
-        gz_args = f"-v 4 -r {world_path}"
+        gz_args = ["-v 4 -r ", world_path]
     else:
-        gz_args = f"-v 4 -r {world_path} --physics-engine gz-physics-bullet-featherstone-plugin"
+        gz_args = ["-v 4 -r ", world_path, " --physics-engine gz-physics-bullet-featherstone-plugin"]
 
     robot_description = ParameterValue(
         Command([
@@ -104,6 +110,7 @@ def generate_launch_description():
 
     return LaunchDescription([
         model_arg,
+        world_arg,
         gazebo_resource_path,
         robot_state_publisher,
         gazebo,

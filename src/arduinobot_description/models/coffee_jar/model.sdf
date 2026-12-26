@@ -1,0 +1,29 @@
+<?xml version="1.0" ?>
+<!--
+Copyright 2020 Google LLC.
+This work is licensed under the Creative Commons Attribution 4.0
+International License: http://creativecommons.org/licenses/by/4.0/
+Scan: "Nescafe_Tasters_Choice_Instant_Coffee_Decaf_House_Blend_Light_7_oz" from Google Scanned Objects.
+Changes: smaller texture, simple collision shape, mass added.
+-->
+<sdf version="1.6">
+    <model name="coffee_jar">
+        <link name="link">
+            <inertial>
+                <pose>0 0 0.0930 0 0 0</pose>
+                <mass>0.3</mass>
+                <inertia>
+                    <ixx>0.001021</ixx><iyy>0.001100</iyy><izz>0.000391</izz>
+                    <ixy>0</ixy><ixz>0</ixz><iyz>0</iyz>
+                </inertia>
+            </inertial>
+            <collision name="collision">
+                <pose>0 0 0.0930 0 0 0</pose>
+                <geometry><box><size>0.097 0.079 0.186</size></box></geometry>
+            </collision>
+            <visual name="visual">
+                <geometry><mesh><uri>meshes/model.obj</uri></mesh></geometry>
+            </visual>
+        </link>
+    </model>
+</sdf>

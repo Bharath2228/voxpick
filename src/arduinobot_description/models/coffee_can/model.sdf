@@ -1,0 +1,29 @@
+<?xml version="1.0" ?>
+<!--
+Copyright 2020 Google LLC.
+This work is licensed under the Creative Commons Attribution 4.0
+International License: http://creativecommons.org/licenses/by/4.0/
+Scan: "Don_Franciscos_Gourmet_Coffee_Medium_Decaf_100_Colombian_12_oz_340_g" from Google Scanned Objects.
+Changes: smaller texture, simple collision shape, mass added.
+-->
+<sdf version="1.6">
+    <model name="coffee_can">
+        <link name="link">
+            <inertial>
+                <pose>0 0 0.0705 0 0 0</pose>
+                <mass>0.4</mass>
+                <inertia>
+                    <ixx>0.000928</ixx><iyy>0.000928</iyy><izz>0.000530</izz>
+                    <ixy>0</ixy><ixz>0</ixz><iyz>0</iyz>
+                </inertia>
+            </inertial>
+            <collision name="collision">
+                <pose>0 0 0.0705 0 0 0</pose>
+                <geometry><cylinder><radius>0.0515</radius><length>0.141</length></cylinder></geometry>
+            </collision>
+            <visual name="visual">
+                <geometry><mesh><uri>meshes/model.obj</uri></mesh></geometry>
+            </visual>
+        </link>
+    </model>
+</sdf>

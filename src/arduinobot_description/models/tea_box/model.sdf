@@ -1,0 +1,29 @@
+<?xml version="1.0" ?>
+<!--
+Copyright 2020 Google LLC.
+This work is licensed under the Creative Commons Attribution 4.0
+International License: http://creativecommons.org/licenses/by/4.0/
+Scan: "The_Coffee_Bean_Tea_Leaf_KCup_Packs_Jasmine_Green_Tea_16_count" from Google Scanned Objects.
+Changes: smaller texture, simple collision shape, mass added.
+-->
+<sdf version="1.6">
+    <model name="tea_box">
+        <link name="link">
+            <inertial>
+                <pose>0 0 0.0740 0 0 0</pose>
+                <mass>0.25</mass>
+                <inertia>
+                    <ixx>0.000665</ixx><iyy>0.000925</iyy><izz>0.000677</izz>
+                    <ixy>0</ixy><ixz>0</ixz><iyz>0</iyz>
+                </inertia>
+            </inertial>
+            <collision name="collision">
+                <pose>0 0 0.0740 0 0 0</pose>
+                <geometry><box><size>0.15 0.1 0.148</size></box></geometry>
+            </collision>
+            <visual name="visual">
+                <geometry><mesh><uri>meshes/model.obj</uri></mesh></geometry>
+            </visual>
+        </link>
+    </model>
+</sdf>
