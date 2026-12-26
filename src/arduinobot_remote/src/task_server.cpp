@@ -6,6 +6,7 @@
 #include <moveit/planning_scene_interface/planning_scene_interface.hpp>
 #include <moveit/robot_state/cartesian_interpolator.hpp>
 #include <moveit/robot_state/robot_state.hpp>
+#include <moveit/task_constructor/container.h>
 #include <moveit/task_constructor/task.h>
 #include <moveit/task_constructor/solvers/cartesian_path.h>
 #include <moveit/task_constructor/solvers/joint_interpolation.h>
@@ -15,9 +16,14 @@
 #include <moveit/task_constructor/stages/move_to.h>
 #include <moveit_msgs/msg/collision_object.hpp>
 #include <shape_msgs/msg/solid_primitive.hpp>
+#include <geometry_msgs/msg/point.hpp>
+#include <geometry_msgs/msg/point_stamped.hpp>
 #include <geometry_msgs/msg/pose.hpp>
 
+#include <algorithm>
+#include <chrono>
 #include <memory>
+#include <mutex>
 #include <thread>
 #include <cmath>
 #include <limits>
@@ -40,10 +46,28 @@ constexpr double kAccelerationScale = 0.1;
 // How far (rad) the wrist may bend from straight in the solved IK targets
 constexpr double kWristTolerance = 0.02;
 
+// Gripper tilts to try when a neighboring block is in the way of a straight wrist
+// (degrees, negative = down), in order
+constexpr double kTilts[] = {-20.0, -30.0, -40.0, -50.0};
+
+constexpr int kPlanAttempts = 3;
+
+// Neighboring blocks, as seen by the camera
+constexpr double kBlockSize = 0.10;
+constexpr double kBlockMargin = 0.01;    // added on every side, covers camera error
+// Block centers are at least one block size apart, so closer detections are the same block
+constexpr double kSameBlockRadius = 0.08;
+// The camera misplaces a block by up to 5 cm while the arm covers part of it, so only
+// trust a position that stays put for about a second (the camera runs at 10 Hz)
+constexpr double kSteadyRadius = 0.01;
+constexpr int kSteadySightings = 10;
+// The arm often hides part of the table from the camera, so remember blocks for a while
+constexpr auto kDetectionTimeout = std::chrono::seconds(60);
+
 // gripper_tcp heights relative to the block / drop zone position
 constexpr double kApproachHeight = 0.30;
 constexpr double kGraspHeight = 0.09;
-constexpr double kLiftHeight = 0.80;
+constexpr double kRaiseHeight = 0.80;
 constexpr double kAboveBinHeight = 0.72;
 constexpr double kReleaseHeight = 0.32;
 
@@ -98,6 +122,10 @@ public:
     std::vector<std::string> drop_zone_colors = {"red", "blue", "green", "yellow"};
     for (const auto& color : drop_zone_colors)
     {
+      detection_subs_.push_back(create_subscription<geometry_msgs::msg::PointStamped>(
+          "/detected_objects/" + color, 10,
+          [this, color](const geometry_msgs::msg::PointStamped& msg) { rememberBlock(color, msg.point); }));
+
       auto drop_zone_pose_values = this->get_parameter(color + "_drop_zone_pose").as_double_array();
       drop_zone_poses_[color] = drop_zone_pose_values;
 
@@ -131,6 +159,19 @@ private:
   std::map<std::string, std::vector<double>> drop_zone_poses_;
   mtc::solvers::PipelinePlannerPtr pipeline_planner_;
 
+  struct SeenBlock
+  {
+    geometry_msgs::msg::Point position;  // last steady position, valid if confirmed
+    bool confirmed;
+    geometry_msgs::msg::Point candidate;  // where it is being seen now
+    int sightings;                        // of the candidate
+    std::chrono::steady_clock::time_point time;
+  };
+  std::vector<rclcpp::Subscription<geometry_msgs::msg::PointStamped>::SharedPtr> detection_subs_;
+  std::mutex seen_blocks_mutex_;
+  std::vector<SeenBlock> seen_blocks_;
+  std::string carried_color_;  // color being picked right now, empty when idle
+
   rclcpp_action::GoalResponse goalCallback(
       const rclcpp_action::GoalUUID& uuid,
       std::shared_ptr<const arduinobot_msgs::action::ArduinobotTask::Goal> goal)
@@ -159,6 +200,112 @@ private:
   {
     // this needs to return quickly to avoid blocking the executor, so spin up a new thread
     std::thread{ std::bind(&TaskServer::execute, this, _1), goal_handle }.detach();
+  }
+
+  static double horizontalDistance(const geometry_msgs::msg::Point& a, double x, double y)
+  {
+    return std::hypot(a.x - x, a.y - y);
+  }
+
+  void rememberBlock(const std::string& color, const geometry_msgs::msg::Point& position)
+  {
+    const auto now = std::chrono::steady_clock::now();
+    std::lock_guard<std::mutex> lock(seen_blocks_mutex_);
+    if (color == carried_color_) {
+      return;  // this could be the block in the gripper, passing over the table
+    }
+    for (auto& block : seen_blocks_) {
+      const auto& known = block.confirmed ? block.position : block.candidate;
+      if (horizontalDistance(known, position.x, position.y) >= kSameBlockRadius) {
+        continue;
+      }
+      block.time = now;
+      if (horizontalDistance(block.candidate, position.x, position.y) < kSteadyRadius) {
+        ++block.sightings;
+      } else {
+        block.candidate = position;
+        block.sightings = 1;
+      }
+      if (block.sightings >= kSteadySightings) {
+        block.position = block.candidate;
+        block.confirmed = true;
+      }
+      return;
+    }
+    seen_blocks_.push_back({position, false, position, 1, now});
+  }
+
+  void setCarriedColor(const std::string& color)
+  {
+    std::lock_guard<std::mutex> lock(seen_blocks_mutex_);
+    carried_color_ = color;
+  }
+
+  // If the pick missed, the camera simply sees the block again
+  void forgetBlock(double x, double y)
+  {
+    std::lock_guard<std::mutex> lock(seen_blocks_mutex_);
+    seen_blocks_.erase(std::remove_if(seen_blocks_.begin(), seen_blocks_.end(),
+                                      [x, y](const SeenBlock& b) {
+                                        return horizontalDistance(b.position, x, y) < kSameBlockRadius;
+                                      }),
+                       seen_blocks_.end());
+  }
+
+  // Adds every block the camera saw recently, except the one being picked, to the planning
+  // scene so MoveIt plans around them. Returns the ids to remove afterwards.
+  std::vector<std::string> addNeighborBlocks(double target_x, double target_y)
+  {
+    std::vector<moveit_msgs::msg::CollisionObject> objects;
+    {
+      const auto now = std::chrono::steady_clock::now();
+      std::lock_guard<std::mutex> lock(seen_blocks_mutex_);
+      seen_blocks_.erase(std::remove_if(seen_blocks_.begin(), seen_blocks_.end(),
+                                        [now](const SeenBlock& b) { return now - b.time > kDetectionTimeout; }),
+                         seen_blocks_.end());
+      for (const auto& block : seen_blocks_) {
+        if (!block.confirmed || horizontalDistance(block.position, target_x, target_y) < kSameBlockRadius) {
+          continue;
+        }
+        moveit_msgs::msg::CollisionObject object;
+        object.header.frame_id = "base_link";
+        object.id = "neighbor_block_" + std::to_string(objects.size());
+        shape_msgs::msg::SolidPrimitive box;
+        box.type = box.BOX;
+        box.dimensions = {kBlockSize + 2 * kBlockMargin, kBlockSize + 2 * kBlockMargin, kBlockSize + 2 * kBlockMargin};
+        geometry_msgs::msg::Pose pose;
+        pose.position = block.position;
+        pose.orientation.w = 1.0;
+        object.primitives.push_back(box);
+        object.primitive_poses.push_back(pose);
+        object.operation = object.ADD;
+        objects.push_back(object);
+      }
+    }
+
+    std::vector<std::string> ids;
+    for (const auto& object : objects) {
+      ids.push_back(object.id);
+    }
+    if (!objects.empty() && !planning_scene_interface_.applyCollisionObjects(objects)) {
+      RCLCPP_WARN(get_logger(), "Could not add the neighboring blocks to the planning scene");
+    }
+    return ids;
+  }
+
+  void removeNeighborBlocks(const std::vector<std::string>& ids)
+  {
+    std::vector<moveit_msgs::msg::CollisionObject> objects;
+    for (const auto& id : ids) {
+      moveit_msgs::msg::CollisionObject object;
+      object.header.frame_id = "base_link";
+      object.id = id;
+      object.operation = object.REMOVE;
+      objects.push_back(object);
+    }
+    if (!objects.empty()) {
+      planning_scene_interface_.applyCollisionObjects(objects);
+    }
   }
 
   // MTC's Cartesian goals also constrain orientation, which this 4-DOF arm can only
@@ -192,13 +339,66 @@ private:
     return joints;
   }
 
-  // Adds the full pick-and-place sequence to the task. Returns false if a target is unreachable.
-  bool buildPickAndPlace(mtc::Task& task, double x, double y, double z, const std::vector<double>& drop_pose)
+  // IK for a position plus a gripper tilt. joint_2, joint_3 and wrist_joint turn about
+  // parallel axes, so the tilt is their sum: 4 equations for 4 joints, solved with damped
+  // Newton steps from the elbow-up default pose.
+  std::optional<std::map<std::string, double>> solveTiltedIK(double x, double y, double z, double tilt)
   {
-    const auto approach_joints = solvePositionIK(x, y, z + kApproachHeight);
+    moveit::core::RobotState state(arm_move_group_->getRobotModel());
+    state.setToDefaultValues();
+    state.setVariablePosition("joint_1", std::atan2(-x, y));  // the arm points along +Y at 0
+    const auto* arm_group = state.getJointModelGroup("arm");
+    const auto* tcp = state.getLinkModel("gripper_tcp");
+
+    for (int i = 0; i < 200; ++i) {
+      state.update();
+      Eigen::Vector4d error;
+      error.head<3>() = Eigen::Vector3d(x, y, z) - state.getGlobalLinkTransform(tcp).translation();
+      error[3] = tilt - (state.getVariablePosition("joint_2") + state.getVariablePosition("joint_3") +
+                         state.getVariablePosition("wrist_joint"));
+      if (error.norm() < 1e-4) {
+        if (!state.satisfiesBounds(arm_group)) {
+          return std::nullopt;
+        }
+        std::map<std::string, double> joints;
+        for (const auto& joint : arm_group->getActiveJointModelNames()) {
+          joints[joint] = state.getVariablePosition(joint);
+        }
+        return joints;
+      }
+
+      Eigen::MatrixXd jacobian;
+      if (!state.getJacobian(arm_group, tcp, Eigen::Vector3d::Zero(), jacobian)) {
+        return std::nullopt;
+      }
+      Eigen::Matrix4d a;
+      a.topRows<3>() = jacobian.topRows<3>();
+      a.row(3) << 0.0, 1.0, 1.0, 1.0;
+      const Eigen::Matrix4d damped = a * a.transpose() + 1e-4 * Eigen::Matrix4d::Identity();
+      Eigen::Vector4d step = a.transpose() * damped.ldlt().solve(error);
+      if (step.norm() > 0.3) {
+        step *= 0.3 / step.norm();
+      }
+
+      Eigen::VectorXd positions;
+      state.copyJointGroupPositions(arm_group, positions);
+      state.setJointGroupPositions(arm_group, Eigen::VectorXd(positions + step));
+    }
+    return std::nullopt;
+  }
+
+  // Adds the full pick-and-place sequence to the task. The pick itself has alternatives:
+  // straight wrist first, then (if allowed) increasing tilts; MTC uses the first one that
+  // plans without collisions and writes its name to chosen_pick.
+  // Returns false if a target is unreachable.
+  bool buildPickAndPlace(mtc::Task& task, double x, double y, double z, const std::vector<double>& drop_pose,
+                         bool allow_tilt, std::string& chosen_pick)
+  {
     const auto above_bin_joints = solvePositionIK(drop_pose[0], drop_pose[1], drop_pose[2] + kAboveBinHeight);
     const auto release_joints = solvePositionIK(drop_pose[0], drop_pose[1], drop_pose[2] + kReleaseHeight);
-    if (!approach_joints || !above_bin_joints || !release_joints) {
+    const auto straight_approach = solvePositionIK(x, y, z + kApproachHeight);
+    const auto raised_joints = solvePositionIK(x, y, z + kRaiseHeight);
+    if (!above_bin_joints || !release_joints || !straight_approach || !raised_joints) {
       return false;
     }
 
@@ -207,8 +407,8 @@ private:
     }
     auto joint_interpolation = std::make_shared<mtc::solvers::JointInterpolationPlanner>();
     auto cartesian_path = std::make_shared<mtc::solvers::CartesianPath>();
-    // The gripper tilts as the arm moves vertically, so allow any rotation
-    // (> pi rad); the default 0.01 rad limit makes descend and lift fail.
+    // With a straight wrist the gripper tilts as the arm moves vertically, so allow any
+    // rotation (> pi rad); the default 0.01 rad limit makes descend and lift fail.
     moveit::core::CartesianPrecision precision;
     precision.rotational = 3.2;
     cartesian_path->setPrecision(precision);
@@ -223,19 +423,14 @@ private:
     const std::map<std::string, double> gripper_open = {{"joint_4", -0.2}, {"joint_5", 0.2}};
     const std::map<std::string, double> gripper_closed = {{"joint_4", -0.102}, {"joint_5", 0.102}};
 
-    auto add_gripper_move = [&](const std::string& name, const std::map<std::string, double>& joints) {
-      auto stage = std::make_unique<mtc::stages::MoveTo>(name, joint_interpolation);
-      stage->setGroup("gripper");
-      stage->setGoal(joints);
-      task.add(std::move(stage));
-    };
-    auto add_arm_move = [&](const std::string& name, const auto& goal) {
-      auto stage = std::make_unique<mtc::stages::MoveTo>(name, pipeline_planner_);
-      stage->setGroup("arm");
+    auto move_to = [](const std::string& name, const mtc::solvers::PlannerInterfacePtr& solver,
+                      const std::string& group, const auto& goal) {
+      auto stage = std::make_unique<mtc::stages::MoveTo>(name, solver);
+      stage->setGroup(group);
       stage->setGoal(goal);
-      task.add(std::move(stage));
+      return stage;
     };
-    auto add_vertical_move = [&](const std::string& name, double distance) {
+    auto move_vertically = [&](const std::string& name, double distance) {
       geometry_msgs::msg::Vector3Stamped direction;
       direction.header.frame_id = "base_link";
       direction.vector.z = distance;
@@ -243,19 +438,60 @@ private:
       stage->setGroup("arm");
       stage->setIKFrame("gripper_tcp");
       stage->setDirection(direction);
-      task.add(std::move(stage));
+      return stage;
     };
 
+    auto picks = std::make_unique<mtc::Fallbacks>("pick");
+    auto add_pick = [&](std::unique_ptr<mtc::SerialContainer> pick) {
+      pick->addSolutionCallback([&chosen_pick, name = pick->name()](const mtc::SolutionBase& solution) {
+        if (!solution.isFailure()) {
+          chosen_pick = name;
+        }
+      });
+      picks->add(std::move(pick));
+    };
+
+    auto straight = std::make_unique<mtc::SerialContainer>("straight wrist");
+    straight->add(move_to("approach", pipeline_planner_, "arm", *straight_approach));
+    straight->add(move_vertically("descend", kGraspHeight - kApproachHeight));
+    straight->add(move_to("close gripper", joint_interpolation, "gripper", gripper_closed));
+    straight->add(move_vertically("lift", kRaiseHeight - kGraspHeight));
+    add_pick(std::move(straight));
+
+    // With a straight wrist the gripper already points down a little; only steeper tilts help
+    const auto straight_grasp = solvePositionIK(x, y, z + kGraspHeight);
+    const double straight_tilt =
+        straight_grasp ? straight_grasp->at("joint_2") + straight_grasp->at("joint_3") + straight_grasp->at("wrist_joint")
+                       : 0.0;
+    for (const double degrees : kTilts) {
+      const double tilt = degrees * M_PI / 180.0;
+      if (!allow_tilt || tilt >= straight_tilt) {
+        continue;
+      }
+      const auto approach = solveTiltedIK(x, y, z + kApproachHeight, tilt);
+      const auto grasp = solveTiltedIK(x, y, z + kGraspHeight, tilt);
+      if (!approach || !grasp) {
+        continue;
+      }
+      // Interpolating the joints keeps the tilt constant between two poses that share it,
+      // and stays within about 12 mm of a straight vertical line over the descend distance
+      auto tilted =
+          std::make_unique<mtc::SerialContainer>("tilted " + std::to_string(static_cast<int>(-degrees)) + " degrees");
+      tilted->add(move_to("approach", pipeline_planner_, "arm", *approach));
+      tilted->add(move_to("descend", joint_interpolation, "arm", *grasp));
+      tilted->add(move_to("close gripper", joint_interpolation, "gripper", gripper_closed));
+      tilted->add(move_to("lift", joint_interpolation, "arm", *approach));
+      tilted->add(move_to("raise and straighten", joint_interpolation, "arm", *raised_joints));
+      add_pick(std::move(tilted));
+    }
+
     task.add(std::make_unique<mtc::stages::CurrentState>("current state"));
-    add_gripper_move("open gripper", gripper_open);
-    add_arm_move("approach", *approach_joints);
-    add_vertical_move("descend", kGraspHeight - kApproachHeight);
-    add_gripper_move("close gripper", gripper_closed);
-    add_vertical_move("lift", kLiftHeight - kGraspHeight);
-    add_arm_move("move above bin", *above_bin_joints);
-    add_arm_move("lower to release", *release_joints);
-    add_gripper_move("release block", gripper_open);
-    add_arm_move("return to base", std::string("home"));
+    task.add(move_to("open gripper", joint_interpolation, "gripper", gripper_open));
+    task.add(std::move(picks));
+    task.add(move_to("move above bin", pipeline_planner_, "arm", *above_bin_joints));
+    task.add(move_to("lower to release", pipeline_planner_, "arm", *release_joints));
+    task.add(move_to("release block", joint_interpolation, "gripper", gripper_open));
+    task.add(move_to("return to base", pipeline_planner_, "arm", std::string("home")));
     return true;
   }
 
@@ -299,30 +535,53 @@ private:
       return;
     }
 
-    mtc::Task task;
-    task.stages()->setName("pick and place");
-    task.setRobotModel(arm_move_group_->getRobotModel());
-
     // The whole sequence is planned before anything moves
-    try {
-      if (!buildPickAndPlace(task, x, y, z, drop_pose_it->second) || !task.plan(1)) {
-        RCLCPP_ERROR(get_logger(), "Failed to plan pick and place for the %s block at (%.3f, %.3f, %.3f)",
-                     target_color[nearest_index].c_str(), x, y, z);
-        goal_handle->abort(result);
-        return;
+    auto plan_pick = [&](bool allow_tilt, std::string& chosen_pick) -> std::unique_ptr<mtc::Task> {
+      auto task = std::make_unique<mtc::Task>();
+      task->stages()->setName("pick and place");
+      task->setRobotModel(arm_move_group_->getRobotModel());
+      try {
+        if (buildPickAndPlace(*task, x, y, z, drop_pose_it->second, allow_tilt, chosen_pick) && task->plan(1)) {
+          return task;
+        }
+      } catch (const mtc::InitStageException& e) {
+        RCLCPP_ERROR_STREAM(get_logger(), "Pick and place setup failed: " << e);
       }
-    } catch (const mtc::InitStageException& e) {
-      RCLCPP_ERROR_STREAM(get_logger(), "Pick and place setup failed: " << e);
+      return nullptr;
+    };
+
+    // Plan around the other blocks; they are only needed in the scene while planning
+    std::string chosen_pick;
+    const auto neighbors = addNeighborBlocks(x, y);
+    // IK and OMPL are partly random, so a failed attempt does not mean there is no way
+    std::unique_ptr<mtc::Task> task;
+    for (int attempt = 0; !task && attempt < kPlanAttempts; ++attempt) {
+      task = plan_pick(true, chosen_pick);
+    }
+    removeNeighborBlocks(neighbors);
+    if (!task && !neighbors.empty()) {
+      RCLCPP_WARN(get_logger(), "No clear way to the %s block, picking it anyway: it may touch other blocks",
+                  target_color[nearest_index].c_str());
+      task = plan_pick(false, chosen_pick);
+    }
+    if (!task) {
+      RCLCPP_ERROR(get_logger(), "Failed to plan pick and place for the %s block at (%.3f, %.3f, %.3f)",
+                   target_color[nearest_index].c_str(), x, y, z);
       goal_handle->abort(result);
       return;
     }
+    RCLCPP_INFO(get_logger(), "Picking the %s block with: %s (%zu other blocks seen)",
+                target_color[nearest_index].c_str(), chosen_pick.c_str(), neighbors.size());
 
     if (goal_handle->is_canceling()) {
       goal_handle->canceled(result);
       return;
     }
 
-    const auto execution = task.execute(*task.solutions().front());
+    setCarriedColor(target_color[nearest_index]);
+    const auto execution = task->execute(*task->solutions().front());
+    forgetBlock(x, y);
+    setCarriedColor("");
     if (execution.val != moveit_msgs::msg::MoveItErrorCodes::SUCCESS) {
       RCLCPP_ERROR(get_logger(), "Pick and place execution failed (MoveIt error code %d)", execution.val);
       if (goal_handle->is_canceling()) {

@@ -14,6 +14,7 @@ find_package(arduinobot_msgs REQUIRED)
 find_package(moveit_ros_planning_interface REQUIRED)
 find_package(moveit_task_constructor_core REQUIRED)
 find_package(behaviortree_cpp REQUIRED)
+find_package(geometry_msgs REQUIRED)
 
 
 add_library(task_server SHARED src/task_server.cpp)
@@ -24,6 +25,7 @@ target_compile_definitions(task_server
   PRIVATE "TASK_SERVER_CPP_BUILDING_DLL")
 ament_target_dependencies(task_server
   "arduinobot_msgs"
+  "geometry_msgs"
   "rclcpp"
   "rclcpp_action"
   "rclcpp_components"
