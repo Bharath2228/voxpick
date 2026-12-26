@@ -44,10 +44,11 @@
             <topic>arduinobot/top_camera</topic>
             <gz_frame_id>top_camera_optical_frame</gz_frame_id>
             <camera>
-                <horizontal_fov>1.9</horizontal_fov>
+                <!-- Just wide enough for the whole table -->
+                <horizontal_fov>1.2</horizontal_fov>
                 <image>
-                    <width>640</width>
-                    <height>480</height>
+                    <width>1280</width>
+                    <height>960</height>
                     <format>R8G8B8</format>
                 </image>
                 <clip>

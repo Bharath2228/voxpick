@@ -10,7 +10,6 @@ color_detector:
     green_range_high: [80, 255, 255]
     yellow_range_low: [25, 100, 100]
     yellow_range_high: [35, 255, 255]
-    min_contour_area: 50
-    max_contour_area: 600
+    min_contour_area: 800
+    max_contour_area: 10000
     table_x_bounds: [-0.75, 0.75]
-    table_y_bounds: [0.8, 2.2]

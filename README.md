@@ -1,6 +1,6 @@
 # 3-dof-bot
 
-A ROS 2 workspace for a 4-DOF robotic arm: URDF/description, Gazebo/Ignition
+A ROS 2 workspace for a 5-DOF robotic arm: URDF/description, Gazebo/Ignition
 simulation, `ros2_control`-based control, MoveIt motion planning, and a
 remote/voice (Alexa) interface.
 
@@ -207,19 +207,20 @@ voice) command into an actual pick-and-place sequence.
   before the arm moves, so an unreachable bin is caught before the block is
   picked up rather than while holding it. Blocks are dropped in turn at four spots
   in the bin, so they don't pile up and roll out.
-- **What the fourth joint does**: the arm started with 3 joints, enough to reach
+- **What the wrist joints do**: the arm started with 3 joints, enough to reach
   a position but not to choose the gripper's angle there. `wrist_joint` adds
   that pitch (negative tilts the gripper down). A pick keeps the wrist straight
   if it can and bends it, up to 50 degrees, if another block is in the way.
-  `joint_4` and `joint_5` are the gripper fingers.
+  `gripper_roll_joint` turns the gripper to match how a product lies; picks in the
+  block world leave it at 0. `joint_4` and `joint_5` are the gripper fingers.
 - **How it avoids the other blocks**: `task_server` adds every block the camera
   has seen in the last minute to MoveIt's planning scene, at its measured height.
   If only blocked blocks are left, the gripper may brush neighbors of about the
   same height, but never taller ones.
 
 Two limits: the camera check shows that a block left the table, not that it
-landed in the bin. And the gripper can't turn sideways, so where blocks stand
-very close together it can fail to get between them and skip a block.
+landed in the bin. And where blocks stand very close together, the gripper can fail
+to get between them and skip a block.
 
 The pick-and-place speed is set by `kVelocityScale` and `kAccelerationScale`
 at the top of `task_server.cpp`, as fractions of the limits in
@@ -244,6 +245,35 @@ the red block," etc. — the skill now has a `PickColorIntent` with a `color`
 slot (built on `AMAZON.Color`) feeding into the exact same text pipeline, and
 a `SortIntent` with an optional color. `AMAZON.StopIntent`,
 `AMAZON.CancelIntent` or a custom `StopIntent` stops a pick or a sort.
+
+### Order packing (in progress)
+
+The next step is a robot that packs an order: it finds the right products and puts
+them in a cardboard box. `order_world.sdf` has the table, the box and four scanned
+products (credits in `src/arduinobot_description/models/CREDITS.md`):
+```bash
+ros2 launch arduinobot_description gazebo.launch.py world:=order_world.sdf
+```
+This table is closer to the robot than the one with the blocks, so tell the rest of the
+stack about it:
+```bash
+ros2 launch arduinobot_remote remote_interface.launch.py scene:=order
+```
+Here the arm picks from above: it points the gripper straight down, turns towards the
+product at a safe height, and only then comes down. A pick (`ArduinobotTask`) can say in
+`target_angle` which way to close the fingers, and the gripper turns to match. Nothing
+measures that angle from the camera yet.
+
+Color can't tell these products apart, so a neural network will. Its training
+pictures come from Gazebo: each one shows products standing and lying at random
+spots, with random light and a random arm pose. A second camera in the same spot
+reports the exact box around each product. This saves 100 labeled pictures in
+`datasets/products`, in the format YOLO reads:
+```bash
+ros2 launch arduinobot_vision training_pictures.launch.py count:=100 seed:=1
+```
+Use another `seed` for other tables. Training and picking by product name are not
+there yet.
 
 ### MTC demo
 

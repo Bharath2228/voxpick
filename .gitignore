@@ -54,3 +54,7 @@ htmlcov/
 # additional
 notes.md
 ROADMAP.md
+
+# Training pictures and trained networks
+datasets/
+runs/

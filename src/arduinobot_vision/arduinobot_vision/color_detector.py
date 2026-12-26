@@ -41,8 +41,8 @@ class ColorDetector(Node):
         self.declare_parameter('green_range_high', [80, 255, 255])
         self.declare_parameter('yellow_range_low', [20, 100, 100])
         self.declare_parameter('yellow_range_high', [35, 255, 255])
-        self.declare_parameter('min_contour_area', 50)
-        self.declare_parameter('max_contour_area', 600)
+        self.declare_parameter('min_contour_area', 800)
+        self.declare_parameter('max_contour_area', 10000)
         self.declare_parameter('table_x_bounds', [-0.75, 0.75])
         self.declare_parameter('table_y_bounds', [0.8, 2.2])
 

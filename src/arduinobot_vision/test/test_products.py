@@ -1,0 +1,35 @@
+import itertools
+import math
+
+from arduinobot_vision.products import footprint_radius, PRODUCTS, resting_pose
+import numpy as np
+import pytest
+
+
+def corners(product, position, quaternion):
+    """Corners of the box around a product, in the world."""
+    width, depth, height = PRODUCTS[product]
+    x, y, z, w = quaternion
+    rotation = np.array([
+        [1 - 2 * (y * y + z * z), 2 * (x * y - z * w), 2 * (x * z + y * w)],
+        [2 * (x * y + z * w), 1 - 2 * (x * x + z * z), 2 * (y * z - x * w)],
+        [2 * (x * z - y * w), 2 * (y * z + x * w), 1 - 2 * (x * x + y * y)]])
+    local = np.array(list(itertools.product(
+        (-width / 2, width / 2), (-depth / 2, depth / 2), (0, height))))
+    return local @ rotation.T + np.array(position)
+
+
+@pytest.mark.parametrize('product', PRODUCTS)
+@pytest.mark.parametrize('side', [None, 0.0, math.pi / 2, math.pi, -math.pi / 2])
+@pytest.mark.parametrize('yaw', [0.0, 0.7, -2.5])
+def test_product_rests_on_the_table_around_its_spot(product, side, yaw):
+    points = corners(product, *resting_pose(product, 0.3, 1.2, 0.4, yaw, side))
+    middle = points.mean(axis=0)
+
+    assert points[:, 2].min() == pytest.approx(0.4, abs=1e-6)
+    assert middle[:2] == pytest.approx([0.3, 1.2], abs=1e-6)
+    height = PRODUCTS[product][2]
+    assert (points[:, 2].max() - 0.4 == pytest.approx(height)) == (side is None)
+    if product != 'coffee_can':
+        reach = np.hypot(*(points[:, :2] - middle[:2]).T).max()
+        assert reach <= footprint_radius(product, side is not None) + 1e-6
