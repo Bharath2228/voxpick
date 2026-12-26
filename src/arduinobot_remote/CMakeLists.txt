@@ -26,7 +26,8 @@ ament_target_dependencies(task_server
   "rclcpp"
   "rclcpp_action"
   "rclcpp_components"
-  "moveit_ros_planning_interface")
+  "moveit_ros_planning_interface"
+  "moveit_task_constructor_core")
 rclcpp_components_register_node(task_server
   PLUGIN "arduinobot_remote::TaskServer"
   EXECUTABLE task_server_node

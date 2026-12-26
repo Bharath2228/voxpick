@@ -4,6 +4,15 @@
 #include "arduinobot_msgs/action/arduinobot_task.hpp"
 #include <moveit/move_group_interface/move_group_interface.hpp>
 #include <moveit/planning_scene_interface/planning_scene_interface.hpp>
+#include <moveit/robot_state/cartesian_interpolator.hpp>
+#include <moveit/robot_state/robot_state.hpp>
+#include <moveit/task_constructor/task.h>
+#include <moveit/task_constructor/solvers/cartesian_path.h>
+#include <moveit/task_constructor/solvers/joint_interpolation.h>
+#include <moveit/task_constructor/solvers/pipeline_planner.h>
+#include <moveit/task_constructor/stages/current_state.h>
+#include <moveit/task_constructor/stages/move_relative.h>
+#include <moveit/task_constructor/stages/move_to.h>
 #include <moveit_msgs/msg/collision_object.hpp>
 #include <shape_msgs/msg/solid_primitive.hpp>
 #include <geometry_msgs/msg/pose.hpp>
@@ -12,12 +21,29 @@
 #include <thread>
 #include <cmath>
 #include <limits>
+#include <map>
+#include <optional>
+#include <string>
+#include <vector>
 
 
 using namespace std::placeholders;
 
+namespace mtc = moveit::task_constructor;
+
 namespace arduinobot_remote
 {
+// Pick-and-place speed, as a fraction of the limits in joint_limits.yaml
+constexpr double kVelocityScale = 0.05;
+constexpr double kAccelerationScale = 0.1;
+
+// gripper_tcp heights relative to the block / drop zone position
+constexpr double kApproachHeight = 0.30;
+constexpr double kGraspHeight = 0.09;
+constexpr double kLiftHeight = 0.80;
+constexpr double kAboveBinHeight = 0.72;
+constexpr double kReleaseHeight = 0.32;
+
 class TaskServer : public rclcpp::Node
 {
 public:
@@ -100,6 +126,7 @@ private:
   moveit::planning_interface::PlanningSceneInterface planning_scene_interface_;
   std::vector<double> arm_joint_goal_, gripper_joint_goal_;
   std::map<std::string, std::vector<double>> drop_zone_poses_;
+  mtc::solvers::PipelinePlannerPtr pipeline_planner_;
 
   rclcpp_action::GoalResponse goalCallback(
       const rclcpp_action::GoalUUID& uuid,
@@ -131,14 +158,98 @@ private:
     std::thread{ std::bind(&TaskServer::execute, this, _1), goal_handle }.detach();
   }
 
-  bool planAndMove(std::shared_ptr<moveit::planning_interface::MoveGroupInterface> move_group)
+  // MTC's Cartesian goals also constrain orientation, which this 3-DOF arm can't
+  // satisfy, so solve position-only IK (position_only_ik in kinematics.yaml) and
+  // plan to the resulting joint values. The position is in base_link, which
+  // coincides with the model frame.
+  std::optional<std::map<std::string, double>> solvePositionIK(double x, double y, double z)
   {
-    moveit::planning_interface::MoveGroupInterface::Plan plan;
-    bool success = (move_group->plan(plan) == moveit::core::MoveItErrorCode::SUCCESS);
-    if (success) {
-      move_group->move();
+    geometry_msgs::msg::Pose pose;
+    pose.position.x = x;
+    pose.position.y = y;
+    pose.position.z = z;
+    pose.orientation.w = 1.0;
+
+    moveit::core::RobotState state(arm_move_group_->getRobotModel());
+    state.setToDefaultValues();
+    const auto* arm_group = state.getJointModelGroup("arm");
+    if (!state.setFromIK(arm_group, pose, "gripper_tcp", 1.0)) {
+      RCLCPP_ERROR(get_logger(), "No IK solution for position (%.3f, %.3f, %.3f)", x, y, z);
+      return std::nullopt;
     }
-    return success;
+
+    std::map<std::string, double> joints;
+    for (const auto& joint : arm_group->getActiveJointModelNames()) {
+      joints[joint] = state.getVariablePosition(joint);
+    }
+    return joints;
+  }
+
+  // Adds the full pick-and-place sequence to the task. Returns false if a target is unreachable.
+  bool buildPickAndPlace(mtc::Task& task, double x, double y, double z, const std::vector<double>& drop_pose)
+  {
+    const auto approach_joints = solvePositionIK(x, y, z + kApproachHeight);
+    const auto above_bin_joints = solvePositionIK(drop_pose[0], drop_pose[1], drop_pose[2] + kAboveBinHeight);
+    const auto release_joints = solvePositionIK(drop_pose[0], drop_pose[1], drop_pose[2] + kReleaseHeight);
+    if (!approach_joints || !above_bin_joints || !release_joints) {
+      return false;
+    }
+
+    if (!pipeline_planner_) {
+      pipeline_planner_ = std::make_shared<mtc::solvers::PipelinePlanner>(shared_from_this());
+    }
+    auto joint_interpolation = std::make_shared<mtc::solvers::JointInterpolationPlanner>();
+    auto cartesian_path = std::make_shared<mtc::solvers::CartesianPath>();
+    // The gripper must tilt as this 3-DOF arm moves vertically, so allow any rotation
+    // (> pi rad); the default 0.01 rad limit makes descend and lift fail.
+    moveit::core::CartesianPrecision precision;
+    precision.rotational = 3.2;
+    cartesian_path->setPrecision(precision);
+
+    for (const mtc::solvers::PlannerInterfacePtr& solver :
+         {mtc::solvers::PlannerInterfacePtr(joint_interpolation), mtc::solvers::PlannerInterfacePtr(cartesian_path),
+          mtc::solvers::PlannerInterfacePtr(pipeline_planner_)}) {
+      solver->setMaxVelocityScalingFactor(kVelocityScale);
+      solver->setMaxAccelerationScalingFactor(kAccelerationScale);
+    }
+
+    const std::map<std::string, double> gripper_open = {{"joint_4", -0.2}, {"joint_5", 0.2}};
+    const std::map<std::string, double> gripper_closed = {{"joint_4", -0.102}, {"joint_5", 0.102}};
+
+    auto add_gripper_move = [&](const std::string& name, const std::map<std::string, double>& joints) {
+      auto stage = std::make_unique<mtc::stages::MoveTo>(name, joint_interpolation);
+      stage->setGroup("gripper");
+      stage->setGoal(joints);
+      task.add(std::move(stage));
+    };
+    auto add_arm_move = [&](const std::string& name, const auto& goal) {
+      auto stage = std::make_unique<mtc::stages::MoveTo>(name, pipeline_planner_);
+      stage->setGroup("arm");
+      stage->setGoal(goal);
+      task.add(std::move(stage));
+    };
+    auto add_vertical_move = [&](const std::string& name, double distance) {
+      geometry_msgs::msg::Vector3Stamped direction;
+      direction.header.frame_id = "base_link";
+      direction.vector.z = distance;
+      auto stage = std::make_unique<mtc::stages::MoveRelative>(name, cartesian_path);
+      stage->setGroup("arm");
+      stage->setIKFrame("gripper_tcp");
+      stage->setDirection(direction);
+      task.add(std::move(stage));
+    };
+
+    task.add(std::make_unique<mtc::stages::CurrentState>("current state"));
+    add_gripper_move("open gripper", gripper_open);
+    add_arm_move("approach", *approach_joints);
+    add_vertical_move("descend", kGraspHeight - kApproachHeight);
+    add_gripper_move("close gripper", gripper_closed);
+    add_vertical_move("lift", kLiftHeight - kGraspHeight);
+    add_arm_move("move above bin", *above_bin_joints);
+    add_arm_move("lower to release", *release_joints);
+    add_gripper_move("release block", gripper_open);
+    add_arm_move("return to base", std::string("home"));
+    return true;
   }
 
   void executeDynamicPick(const std::shared_ptr<rclcpp_action::ServerGoalHandle<arduinobot_msgs::action::ArduinobotTask>> goal_handle)
@@ -171,101 +282,47 @@ private:
     double y = target_y[nearest_index];
     double z = target_z[nearest_index];
 
-    std::vector<double> gripper_open = {-0.2, 0.2};
-    std::vector<double> gripper_closed = {-0.102, 0.102};
-
     auto result = std::make_shared<arduinobot_msgs::action::ArduinobotTask::Result>();
-
-    std::vector<double> base_joint_goal = {0.0, 0.0, 0.0};
-
-
-    gripper_move_group_->setStartState(*gripper_move_group_->getCurrentState());
-    gripper_move_group_->setJointValueTarget(gripper_open);
-    if (!planAndMove(gripper_move_group_)) {
-      RCLCPP_ERROR(get_logger(), "Failed to open gripper");
-      result->success = false;
-      goal_handle->abort(result);
-      return;
-    }
-
-    arm_move_group_->setStartState(*arm_move_group_->getCurrentState());
-    arm_move_group_->setPositionTarget(x, y, z + 0.30, "gripper_tcp");
-    if (!planAndMove(arm_move_group_)) {
-      RCLCPP_ERROR(get_logger(), "Failed to reach approach pose");
-      result->success = false;
-      goal_handle->abort(result);
-      return;
-    }
-
-    arm_move_group_->setStartState(*arm_move_group_->getCurrentState());
-    arm_move_group_->setPositionTarget(x, y, z + 0.09, "gripper_tcp");
-    if (!planAndMove(arm_move_group_)) {
-      RCLCPP_ERROR(get_logger(), "Failed to descend to object");
-      result->success = false;
-      goal_handle->abort(result);
-      return;
-    }
-
-    gripper_move_group_->setStartState(*gripper_move_group_->getCurrentState());
-    gripper_move_group_->setJointValueTarget(gripper_closed);
-    if (!planAndMove(gripper_move_group_)) {
-      RCLCPP_ERROR(get_logger(), "Failed to close gripper");
-      result->success = false;
-      goal_handle->abort(result);
-      return;
-    }
-
-    arm_move_group_->setStartState(*arm_move_group_->getCurrentState());
-    arm_move_group_->setPositionTarget(x, y, z + 0.80, "gripper_tcp");
-    if (!planAndMove(arm_move_group_)) {
-      RCLCPP_ERROR(get_logger(), "Failed to lift object");
-      result->success = false;
-      goal_handle->abort(result);
-      return;
-    }
+    result->success = false;
 
     auto drop_pose_it = drop_zone_poses_.find(target_color[nearest_index]);
     if (drop_pose_it == drop_zone_poses_.end()) {
       RCLCPP_ERROR(get_logger(), "Unknown drop zone color: %s", target_color[nearest_index].c_str());
-      result->success = false;
-      goal_handle->abort(result);
-      return;
-    }
-    const auto& drop_pose = drop_pose_it->second;
-
-    arm_move_group_->setStartState(*arm_move_group_->getCurrentState());
-    arm_move_group_->setPositionTarget(drop_pose[0], drop_pose[1], drop_pose[2] + 0.72, "gripper_tcp");
-    if (!planAndMove(arm_move_group_)) {
-      RCLCPP_ERROR(get_logger(), "Failed to reach intermediate zone");
-      result->success = false;
       goal_handle->abort(result);
       return;
     }
 
-    arm_move_group_->setStartState(*arm_move_group_->getCurrentState());
-    arm_move_group_->setPositionTarget(drop_pose[0], drop_pose[1], drop_pose[2] + 0.32, "gripper_tcp");
-    if (!planAndMove(arm_move_group_)) {
-      RCLCPP_ERROR(get_logger(), "Failed to reach drop zone");
-      result->success = false;
+    mtc::Task task;
+    task.stages()->setName("pick and place");
+    task.setRobotModel(arm_move_group_->getRobotModel());
+
+    // The whole sequence is planned before anything moves
+    try {
+      if (!buildPickAndPlace(task, x, y, z, drop_pose_it->second) || !task.plan(1)) {
+        RCLCPP_ERROR(get_logger(), "Failed to plan pick and place for the %s block at (%.3f, %.3f, %.3f)",
+                     target_color[nearest_index].c_str(), x, y, z);
+        goal_handle->abort(result);
+        return;
+      }
+    } catch (const mtc::InitStageException& e) {
+      RCLCPP_ERROR_STREAM(get_logger(), "Pick and place setup failed: " << e);
       goal_handle->abort(result);
       return;
     }
 
-    gripper_move_group_->setStartState(*gripper_move_group_->getCurrentState());
-    gripper_move_group_->setJointValueTarget(gripper_open);
-    if (!planAndMove(gripper_move_group_)) {
-      RCLCPP_ERROR(get_logger(), "Failed to release block at drop zone");
-      result->success = false;
-      goal_handle->abort(result);
+    if (goal_handle->is_canceling()) {
+      goal_handle->canceled(result);
       return;
     }
 
-    arm_move_group_->setStartState(*arm_move_group_->getCurrentState());
-    arm_move_group_->setJointValueTarget(base_joint_goal);
-    if (!planAndMove(arm_move_group_)) {
-      RCLCPP_ERROR(get_logger(), "Failed to reach base pose");
-      result->success = false;
-      goal_handle->abort(result);
+    const auto execution = task.execute(*task.solutions().front());
+    if (execution.val != moveit_msgs::msg::MoveItErrorCodes::SUCCESS) {
+      RCLCPP_ERROR(get_logger(), "Pick and place execution failed (MoveIt error code %d)", execution.val);
+      if (goal_handle->is_canceling()) {
+        goal_handle->canceled(result);
+      } else {
+        goal_handle->abort(result);
+      }
       return;
     }
 
