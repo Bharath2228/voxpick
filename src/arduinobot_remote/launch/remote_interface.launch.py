@@ -61,6 +61,9 @@ def generate_launch_description():
         package="arduinobot_vision",
         executable="color_detector",
         parameters=[color_detector_params, {"use_sim_time": is_sim}],
+        # cv_bridge is built against the system NumPy 1.x, so ignore any newer
+        # NumPy/OpenCV installed with pip in ~/.local
+        additional_env={"PYTHONNOUSERSITE": "1"},
     )
 
     command_interpreter_node = Node(
