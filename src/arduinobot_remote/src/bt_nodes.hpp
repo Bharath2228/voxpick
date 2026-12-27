@@ -40,6 +40,7 @@ public:
   static BT::PortsList providedPorts()
   {
     return {BT::InputPort<std::string>("color"), BT::InputPort<geometry_msgs::msg::Point>("position"),
+            BT::InputPort<double>("angle", "see target_angle in ArduinobotTask"),
             BT::InputPort<bool>("allow_contact", false, "see ArduinobotTask"), BT::BidirectionalPort<bool>("blocked"),
             BT::OutputPort<bool>("empty")};
   }
@@ -57,6 +58,9 @@ public:
     goal.target_y = {position.y};
     goal.target_z = {position.z};
     goal.target_color = {requireInput<std::string>(*this, "color")};
+    if (const auto angle = getInput<double>("angle")) {
+      goal.target_angle = {*angle};
+    }
     goal.allow_contact = getInput<bool>("allow_contact").value_or(false);
 
     blocked_ = false;

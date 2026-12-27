@@ -6,7 +6,7 @@
 
 #include <behaviortree_cpp/bt_factory.h>
 #include <geometry_msgs/msg/point.hpp>
-#include <geometry_msgs/msg/point_stamped.hpp>
+#include <geometry_msgs/msg/pose_stamped.hpp>
 #include <rclcpp/rclcpp.hpp>
 #include <rclcpp_action/rclcpp_action.hpp>
 #include <tf2_ros/buffer.h>
@@ -35,14 +35,14 @@ static const char* kTreeXml = R"(
       <KeepRunningUntilFailure>
         <Sequence>
           <BelowLimit/>
-          <FindNextBlock only_color="{only_color}" skipped="{skipped}" color="{color}" position="{target}" others="{others}"
+          <FindNextBlock only_color="{only_color}" skipped="{skipped}" color="{color}" position="{target}" angle="{angle}" others="{others}"
                          allow_contact="{allow_contact}" blocked="{blocked}"/>
           <Fallback>
             <RetryUntilSuccessful num_attempts="3">
               <Sequence>
-                <PickAndPlace color="{color}" position="{target}" allow_contact="{allow_contact}"
+                <PickAndPlace color="{color}" position="{target}" angle="{angle}" allow_contact="{allow_contact}"
                               blocked="{blocked}" empty="{empty}"/>
-                <CheckBlockGone color="{color}" others="{others}" position="{target}" empty="{empty}"/>
+                <CheckBlockGone color="{color}" others="{others}" position="{target}" angle="{angle}" empty="{empty}"/>
               </Sequence>
             </RetryUntilSuccessful>
             <LeaveForLater color="{color}" position="{target}" allow_contact="{allow_contact}" blocked="{blocked}"/>
@@ -57,8 +57,9 @@ static const char* kTreeXml = R"(
 
 struct Block
 {
-  std::string color;
-  Point position;  // middle of its top face
+  std::string color;  // or the name of a product
+  Point position;     // middle of its top face
+  double angle = 0.0;  // which way to close the fingers; only used when picking from above
 };
 using Blocks = std::vector<Block>;
 
@@ -119,12 +120,15 @@ struct Waiting
 class Camera
 {
 public:
-  explicit Camera(rclcpp::Node::SharedPtr node)
+  Camera(rclcpp::Node::SharedPtr node, const std::vector<std::string>& names)
   {
-    for (const std::string color : {"red", "blue", "green", "yellow"}) {
-      subscriptions_.push_back(node->create_subscription<geometry_msgs::msg::PointStamped>(
+    for (const auto& color : names) {
+      subscriptions_.push_back(node->create_subscription<geometry_msgs::msg::PoseStamped>(
           "/detected_objects/" + color, 50,
-          [this, color](const geometry_msgs::msg::PointStamped& msg) { add({color, msg.point}); }));
+          [this, color](const geometry_msgs::msg::PoseStamped& msg) {
+            const auto& turn = msg.pose.orientation;  // about z only
+            add({color, msg.pose.position, 2 * std::atan2(turn.z, turn.w)});
+          }));
     }
   }
 
@@ -182,7 +186,7 @@ private:
     sightings_.push_back({block, now});
   }
 
-  std::vector<rclcpp::Subscription<geometry_msgs::msg::PointStamped>::SharedPtr> subscriptions_;
+  std::vector<rclcpp::Subscription<geometry_msgs::msg::PoseStamped>::SharedPtr> subscriptions_;
   std::deque<Sighting> sightings_;
 };
 
@@ -202,7 +206,7 @@ public:
   {
     return {BT::InputPort<std::string>("only_color", "empty for all colors"), BT::InputPort<Blocks>("skipped"),
             BT::OutputPort<std::string>("color"),
-            BT::OutputPort<Point>("position"),
+            BT::OutputPort<Point>("position"), BT::OutputPort<double>("angle"),
             BT::OutputPort<Blocks>("others", "blocks that should still be there after the pick"),
             BT::OutputPort<bool>("allow_contact"), BT::OutputPort<bool>("blocked")};
   }
@@ -258,6 +262,7 @@ public:
     others.erase(next);
     setOutput("color", target.color);
     setOutput("position", target.position);
+    setOutput("angle", target.angle);
     setOutput("others", others);
     return BT::NodeStatus::SUCCESS;
   }
@@ -287,7 +292,8 @@ public:
   static BT::PortsList providedPorts()
   {
     return {BT::InputPort<std::string>("color"), BT::InputPort<Blocks>("others"),
-            BT::BidirectionalPort<Point>("position"), BT::InputPort<bool>("empty", "the gripper held nothing")};
+            BT::BidirectionalPort<Point>("position"), BT::OutputPort<double>("angle"),
+            BT::InputPort<bool>("empty", "the gripper held nothing")};
   }
 
   BT::NodeStatus tick() override
@@ -296,11 +302,16 @@ public:
     const auto others = requireInput<Blocks>(*this, "others");
     const auto target = requireInput<Point>(*this, "position");
 
+    // Before the first pick the arm can hide blocks near the target. If the gripper held the
+    // target, a block that shows up beside its spot is one of those.
+    const bool empty = requireInput<bool>(*this, "empty");
+    const double radius = *sorted_ == 0 && !empty ? kSameBlockRadius : kMissRadius;
+
     const Block* found = nullptr;
     const Blocks seen = camera_->blocks();
     for (const auto& block : seen) {
       if (block.color == color && !contains(others, block) && !wasBelow(block.position, target) &&
-          distance(block.position, target) < kMissRadius &&
+          distance(block.position, target) < radius &&
           (!found || distance(block.position, target) < distance(found->position, target))) {
         found = &block;
       }
@@ -310,9 +321,10 @@ public:
       RCLCPP_WARN(node_->get_logger(), "CheckBlockGone: missed, the %s block is still at (%.2f, %.2f)", color.c_str(),
                   found->position.x, found->position.y);
       setOutput("position", found->position);
+      setOutput("angle", found->angle);
       return BT::NodeStatus::FAILURE;
     }
-    if (requireInput<bool>(*this, "empty")) {
+    if (empty) {
       ++*missed_;
       RCLCPP_WARN(node_->get_logger(), "CheckBlockGone: missed, and the camera doesn't see the %s block now",
                   color.c_str());
@@ -401,7 +413,9 @@ class SortServer
 {
 public:
   explicit SortServer(rclcpp::Node::SharedPtr node)
-    : node_(node), camera_(std::make_shared<Camera>(node)),
+    : node_(node),
+      names_(node->declare_parameter<std::vector<std::string>>("objects", {"red", "blue", "green", "yellow"})),
+      camera_(std::make_shared<Camera>(node, names_)),
       tf_(std::make_shared<tf2_ros::Buffer>(node->get_clock())),
       tf_listener_(*tf_, node, false),  // the main loop spins the node
       pick_client_(rclcpp_action::create_client<PickAndPlace::Task>(node, "task_server"))
@@ -469,7 +483,7 @@ private:
       return "MoveIt";
     }
     if (!camera_->isConnected()) {
-      return "color_detector";
+      return "the camera detector";
     }
     if (!tf_->canTransform("base_link", "gripper_tcp", tf2::TimePointZero)) {
       return "the gripper position on tf";
@@ -479,12 +493,11 @@ private:
 
   rclcpp_action::GoalResponse onGoal(const std::string& color)
   {
-    static const std::vector<std::string> known = {"", "red", "blue", "green", "yellow"};
     const std::string missing = missingPart();
     if (goal_handle_) {
       RCLCPP_WARN(node_->get_logger(), "Already sorting");
-    } else if (std::find(known.begin(), known.end(), color) == known.end()) {
-      RCLCPP_ERROR(node_->get_logger(), "Unknown color '%s'", color.c_str());
+    } else if (!color.empty() && std::find(names_.begin(), names_.end(), color) == names_.end()) {
+      RCLCPP_ERROR(node_->get_logger(), "Unknown color or product '%s'", color.c_str());
     } else if (!missing.empty()) {
       RCLCPP_ERROR(node_->get_logger(), "Can't sort without %s; launch the full stack first", missing.c_str());
     } else {
@@ -519,6 +532,7 @@ private:
   }
 
   rclcpp::Node::SharedPtr node_;
+  std::vector<std::string> names_;  // what can be asked for
   std::shared_ptr<Camera> camera_;
   std::shared_ptr<tf2_ros::Buffer> tf_;
   tf2_ros::TransformListener tf_listener_;

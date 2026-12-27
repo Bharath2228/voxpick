@@ -34,6 +34,7 @@
 #include <optional>
 #include <utility>
 #include <set>
+#include <sstream>
 #include <string>
 #include <vector>
 
@@ -66,9 +67,20 @@ constexpr double kTilts[] = {-20.0, -30.0, -40.0, -50.0};
 // the top of the product (it grasps below the top)...
 constexpr double kAboveApproachHeights[] = {0.13, 0.10};  // the lower one for far products
 constexpr double kAboveGraspHeight = -0.045;
-constexpr double kAboveMinGrasp = 0.105;  // ...but at least this far above the table
+constexpr double kFingertipClearance = 0.011;  // ...but with the fingertips this far above the table
+// The tips of the open fingers, seen from gripper_tcp: along the closing direction, along the
+// fingers, and on both sides of the fingers
+constexpr double kTipSpread = 0.15;
+constexpr double kTipLength = 0.094;
+constexpr double kTipSides[] = {-0.092, -0.002};
+constexpr double kHalfProduct = 0.05;  // about where the tips end up when closed on a product
+constexpr double kMinGrip = 0.02;      // both tips must reach this far below the product's top
 // The arm turns towards the product this far above the table, clear of everything on it
 constexpr double kAboveTurnHeight = 0.38;
+// Products too far away for that are picked with the gripper leaning outward, in steps of
+// this many degrees, and only as far as needed
+constexpr int kLeanStep = 5;
+constexpr int kMaxLean = 45;
 
 constexpr int kPlanAttempts = 3;
 
@@ -145,24 +157,21 @@ public:
 
     planning_scene_interface_.applyCollisionObject(table_object);
 
-// Drop zone boxes (red, blue, green, yellow)
+// What the camera can find on this table, and the box that each of them goes in
+    const auto drop_zone_colors =
+        this->declare_parameter<std::vector<std::string>>("objects", {"red", "blue", "green", "yellow"});
 
     this->declare_parameter<std::vector<double>>("drop_zone_size", {0.5, 0.5, 0.2});
-    this->declare_parameter<std::vector<double>>("red_drop_zone_pose", {-1.35, 1.3, 0.1});
-    this->declare_parameter<std::vector<double>>("blue_drop_zone_pose", {-1.35, 0.5, 0.1});
-    this->declare_parameter<std::vector<double>>("green_drop_zone_pose", {1.35, 1.3, 0.1});
-    this->declare_parameter<std::vector<double>>("yellow_drop_zone_pose", {1.35, 0.5, 0.1});
 
     auto drop_zone_size = this->get_parameter("drop_zone_size").as_double_array();
 
-    std::vector<std::string> drop_zone_colors = {"red", "blue", "green", "yellow"};
     for (const auto& color : drop_zone_colors)
     {
-      detection_subs_.push_back(create_subscription<geometry_msgs::msg::PointStamped>(
+      detection_subs_.push_back(create_subscription<geometry_msgs::msg::PoseStamped>(
           "/detected_objects/" + color, 10,
-          [this, color](const geometry_msgs::msg::PointStamped& msg) { rememberBlock(color, msg.point); }));
+          [this, color](const geometry_msgs::msg::PoseStamped& msg) { rememberBlock(color, msg.pose.position); }));
 
-      auto drop_zone_pose_values = this->get_parameter(color + "_drop_zone_pose").as_double_array();
+      auto drop_zone_pose_values = this->declare_parameter<std::vector<double>>(color + "_drop_zone_pose");
       drop_zone_poses_[color] = drop_zone_pose_values;
 
       moveit_msgs::msg::CollisionObject drop_zone_object;
@@ -195,7 +204,7 @@ private:
   std::map<std::string, std::vector<double>> drop_zone_poses_;
   double table_top_;
   bool pick_from_above_;
-  std::map<std::string, int> dropped_;  // blocks put in each bin so far
+  std::map<std::vector<double>, int> dropped_;  // blocks put in each bin so far, by its position
 
   // Wrist angles that closed on nothing at the block picked last
   struct LastMiss
@@ -217,7 +226,7 @@ private:
     int sightings;                        // of the candidate
     std::chrono::steady_clock::time_point time;
   };
-  std::vector<rclcpp::Subscription<geometry_msgs::msg::PointStamped>::SharedPtr> detection_subs_;
+  std::vector<rclcpp::Subscription<geometry_msgs::msg::PoseStamped>::SharedPtr> detection_subs_;
   std::mutex seen_blocks_mutex_;
   std::vector<SeenBlock> seen_blocks_;
   std::string carried_color_;  // color being picked right now, empty when idle
@@ -477,40 +486,94 @@ private:
   // then moves over the product, so it can't push the product or its neighbors on the way.
   struct PickFromAbove
   {
+    std::string name;
     std::map<std::string, double> ready, turned, approach, grasp;
   };
-  // With close_along (an angle about z, rad), the gripper turns so its fingers close that way.
-  std::optional<PickFromAbove> solvePickFromAbove(double x, double y, double z, std::optional<double> close_along)
+
+  // The gripper points straight down if it can, and otherwise leans outward as little as
+  // possible. Also returns the next lean, in case the first one has no clear way.
+  std::vector<PickFromAbove> solvePicksFromAbove(double x, double y, double z, std::optional<double> close_along)
   {
-    const double down = -M_PI / 2;
+    std::vector<PickFromAbove> picks;
+    for (int lean = 0; lean <= kMaxLean && picks.size() < 2; lean += kLeanStep) {
+      auto pick = solvePickFromAbove(x, y, z, close_along, lean * M_PI / 180.0);
+      if (!pick) {
+        continue;
+      }
+      pick->name = lean == 0 ? "from above" : "leaning " + std::to_string(lean) + " degrees";
+      picks.push_back(*pick);
+      if (lean == 0) {
+        break;
+      }
+    }
+    if (picks.empty()) {
+      RCLCPP_ERROR(get_logger(), "Can't reach (%.2f, %.2f, %.2f) from above", x, y, z);
+    }
+    return picks;
+  }
+
+  // With close_along (an angle about z, rad), the gripper turns so its fingers close that way.
+  std::optional<PickFromAbove> solvePickFromAbove(double x, double y, double z, std::optional<double> close_along,
+                                                  double lean)
+  {
+    const double tilt = -M_PI / 2 + lean;
+    auto grasp = solveTiltedIK(x, y, z, tilt);
+    if (!grasp) {
+      return std::nullopt;
+    }
+    moveit::core::RobotState state(arm_move_group_->getRobotModel());
+    state.setToDefaultValues();
+    state.setVariablePositions(*grasp);
+    // Its x axis is where the fingers close, and its y axis where they point
+    Eigen::Matrix3d gripper = state.getGlobalLinkTransform("gripper_tcp").rotation();
+    double roll = 0.0;
+    if (close_along) {
+      // Turning about the y axis, get as close to the wanted direction as possible. Half a
+      // turn makes no difference, so stay within the joint's limits (-60 to 120 degrees).
+      const Eigen::Vector3d wanted(std::cos(*close_along), std::sin(*close_along), 0.0);
+      const double middle = M_PI / 6;
+      const double angle = std::atan2(-gripper.col(2).dot(wanted), gripper.col(0).dot(wanted));
+      roll = middle + std::remainder(angle - middle, M_PI);
+      gripper = gripper * Eigen::AngleAxisd(roll, Eigen::Vector3d::UnitY());
+    }
+
+    // When the gripper leans, one finger can hang lower than the other
+    double lowest_tip = 0.0;
+    for (const double side : kTipSides) {
+      const double height = kTipLength * gripper(2, 1) + side * gripper(2, 2);
+      lowest_tip = std::min(lowest_tip, height - kTipSpread * std::abs(gripper(2, 0)));
+    }
+    const double grasp_z = std::max(z + kAboveGraspHeight, table_top_ + kFingertipClearance - lowest_tip);
+    if (lean > 0.0 &&
+        grasp_z + kTipLength * gripper(2, 1) + kHalfProduct * std::abs(gripper(2, 0)) > z - kMinGrip) {
+      return std::nullopt;
+    }
+    const Eigen::Vector3d grasp_point(x, y, grasp_z);
+    grasp = solveTiltedIK(x, y, grasp_z, tilt);
+    if (!grasp) {
+      return std::nullopt;
+    }
+
+    // Come in the way the fingers point, so they pass on both sides of the product
     std::optional<std::map<std::string, double>> approach;
     for (const double height : kAboveApproachHeights) {
       if (!approach) {
-        approach = solveTiltedIK(x, y, z + height, down);
+        const Eigen::Vector3d point = grasp_point - gripper.col(1) * (z + height - grasp_point.z());
+        approach = solveTiltedIK(point.x(), point.y(), point.z(), tilt);
       }
     }
-    const auto grasp =
-        solveTiltedIK(x, y, std::max(z + kAboveGraspHeight, table_top_ + kAboveMinGrasp), down);
-    if (!approach || !grasp) {
-      RCLCPP_ERROR(get_logger(), "Can't reach (%.2f, %.2f, %.2f) from above", x, y, z);
+    if (!approach) {
       return std::nullopt;
     }
     // Higher up the arm reaches less far, so it may have to turn closer to the robot
     for (double reach = 1.0; reach > 0.5; reach -= 0.04) {
-      const auto turned = solveTiltedIK(x * reach, y * reach, table_top_ + kAboveTurnHeight, down);
+      const auto turned = solveTiltedIK(x * reach, y * reach, table_top_ + kAboveTurnHeight, tilt);
       if (turned) {
         auto ready = *turned;
         ready["joint_1"] = arm_move_group_->getCurrentState()->getVariablePosition("joint_1");
-        PickFromAbove pick{ready, *turned, *approach, *grasp};
-        if (close_along) {
-          // Pointing down and unturned, the fingers close along joint_1's angle. Half a turn
-          // makes no difference, so use the one within the joint's limits (-60 to 120 degrees).
-          const double middle = M_PI / 6;
-          const double roll =
-              middle + std::remainder(approach->at("joint_1") - *close_along - middle, M_PI);
-          for (auto* joints : {&pick.ready, &pick.turned, &pick.approach, &pick.grasp}) {
-            (*joints)["gripper_roll_joint"] = roll;
-          }
+        PickFromAbove pick{"", ready, *turned, *approach, *grasp};
+        for (auto* joints : {&pick.ready, &pick.turned, &pick.approach, &pick.grasp}) {
+          (*joints)["gripper_roll_joint"] = roll;
         }
         return pick;
       }
@@ -530,7 +593,8 @@ private:
   {
     const auto above_bin_joints = solvePositionIK(drop_pose[0], drop_pose[1], drop_pose[2] + kAboveBinHeight);
     const auto release_joints = solvePositionIK(drop_pose[0], drop_pose[1], drop_pose[2] + kReleaseHeight);
-    const auto from_above = pick_from_above_ ? solvePickFromAbove(x, y, z, close_along) : std::nullopt;
+    const auto from_above =
+        pick_from_above_ ? solvePicksFromAbove(x, y, z, close_along) : std::vector<PickFromAbove>{};
     const auto straight_approach =
         pick_from_above_ ? std::nullopt : solvePositionIK(x, y, z + kApproachHeight);
     const double grasp_z = std::max(z + kGraspHeight, table_top_ + kMinGraspAboveTable);
@@ -538,10 +602,10 @@ private:
     if (!raised_joints) {
       raised_joints = solvePositionIK(x, y, kLowerRaisedZ);
     }
-    if (!raised_joints && from_above) {
-      raised_joints = from_above->turned;
+    if (!raised_joints && !from_above.empty()) {
+      raised_joints = from_above.front().turned;
     }
-    if (!above_bin_joints || !release_joints || !raised_joints || (!straight_approach && !from_above)) {
+    if (!above_bin_joints || !release_joints || !raised_joints || (!straight_approach && from_above.empty())) {
       return false;
     }
 
@@ -588,14 +652,14 @@ private:
     // on the way. A Cartesian path would control only the position here, and the wrist could
     // swing by 90 degrees.
     auto add_pick_at = [&](const std::string& name, const std::map<std::string, double>& approach,
-                           const std::map<std::string, double>& grasp) {
-      if (last_miss_.picks.count(name) > 0) {
+                           const std::map<std::string, double>& grasp, const PickFromAbove* above = nullptr) {
+      if (!above && last_miss_.picks.count(name) > 0) {
         return;  // it just missed this block, so try another wrist angle
       }
       auto pick = std::make_unique<mtc::SerialContainer>(name);
-      if (from_above) {
-        pick->add(move_to("get ready", free_motion, "arm", from_above->ready));
-        pick->add(move_to("turn", free_motion, "arm", from_above->turned));
+      if (above) {
+        pick->add(move_to("get ready", free_motion, "arm", above->ready));
+        pick->add(move_to("turn", free_motion, "arm", above->turned));
       }
       pick->add(move_to("approach", free_motion, "arm", approach));
       pick->add(move_to("descend", joint_interpolation, "arm", grasp));
@@ -605,8 +669,8 @@ private:
       add_pick(std::move(pick));
     };
 
-    if (from_above) {
-      add_pick_at("from above", from_above->approach, from_above->grasp);
+    for (const auto& pick : from_above) {
+      add_pick_at(pick.name, pick.approach, pick.grasp, &pick);
     }
     const auto straight_grasp =
         straight_approach ? solvePositionIK(x, y, grasp_z, *straight_approach) : std::nullopt;
@@ -618,7 +682,7 @@ private:
         straight_grasp ? straight_grasp->at("joint_2") + straight_grasp->at("joint_3") + straight_grasp->at("wrist_joint")
                        : 0.0;
     for (const double degrees : kTilts) {
-      if (from_above) {
+      if (pick_from_above_) {
         break;
       }
       const double tilt = degrees * M_PI / 180.0;
@@ -839,18 +903,26 @@ private:
     }
 
     std::vector<double> drop_pose = drop_pose_it->second;
-    const int spot = dropped_[target_color[nearest_index]] % 4;
+    const int spot = dropped_[drop_pose_it->second] % 4;
     drop_pose[0] += spot % 2 == 0 ? kDropOffset : -kDropOffset;
     drop_pose[1] += spot < 2 ? kDropOffset : -kDropOffset;
 
     // The whole sequence is planned before anything moves
+    bool reachable = false;
+    std::string failure;  // the step that could not be planned
     auto plan_pick = [&](std::string& chosen_pick) -> std::unique_ptr<mtc::Task> {
       auto task = std::make_unique<mtc::Task>();
       task->stages()->setName("pick and place");
       task->setRobotModel(arm_move_group_->getRobotModel());
       try {
-        if (buildPickAndPlace(*task, x, y, z, close_along, drop_pose, chosen_pick) && task->plan(1)) {
-          return task;
+        if (buildPickAndPlace(*task, x, y, z, close_along, drop_pose, chosen_pick)) {
+          reachable = true;
+          if (task->plan(1)) {
+            return task;
+          }
+          std::ostringstream reason;
+          task->explainFailure(reason);
+          failure = reason.str();
         }
       } catch (const mtc::InitStageException& e) {
         RCLCPP_ERROR_STREAM(get_logger(), "Pick and place setup failed: " << e);
@@ -878,7 +950,10 @@ private:
         plan_around(z + kTallerNeighbor, kBlockMargin);
       }
     }
-    if (!task && !neighbors.empty()) {
+    if (!task && !failure.empty()) {
+      RCLCPP_INFO(get_logger(), "No plan: %s", failure.c_str());
+    }
+    if (!task && reachable && !neighbors.empty()) {
       RCLCPP_WARN(get_logger(), "No clear way to the %s block at (%.2f, %.2f)", target_color[nearest_index].c_str(), x,
                   y);
       result->blocked = true;
@@ -913,7 +988,7 @@ private:
     executed = executed && executeSolution(place, is_canceling);
     if (executed) {
       last_miss_ = LastMiss{};
-      ++dropped_[target_color[nearest_index]];
+      ++dropped_[drop_pose_it->second];
     }
     forgetBlock(x, y);
     setCarriedColor("");

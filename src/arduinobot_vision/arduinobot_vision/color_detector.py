@@ -1,7 +1,7 @@
 from arduinobot_vision.block_detector import BlockDetector
 import cv2
 from cv_bridge import CvBridge
-from geometry_msgs.msg import PointStamped
+from geometry_msgs.msg import PointStamped, PoseStamped
 from message_filters import Subscriber, TimeSynchronizer
 import numpy as np
 import rclpy
@@ -10,6 +10,19 @@ import rclpy.time
 from sensor_msgs.msg import CameraInfo, Image
 from tf2_geometry_msgs import do_transform_point
 from tf2_ros import Buffer, TransformException, TransformListener
+
+
+def camera_axes(transform):
+    """Return the camera's axes (as a rotation matrix) and position in base_link."""
+    def move(*point_in_camera):
+        point = PointStamped()
+        point.point.x, point.point.y, point.point.z = point_in_camera
+        moved = do_transform_point(point, transform).point
+        return np.array([moved.x, moved.y, moved.z])
+    position = move(0.0, 0.0, 0.0)
+    axes = [move(*axis) - position
+            for axis in ((1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, 0.0, 1.0))]
+    return np.stack(axes, axis=1), position
 
 
 class ColorDetector(Node):
@@ -26,10 +39,10 @@ class ColorDetector(Node):
 
         self.bridge = CvBridge()
 
-        self.red_pub = self.create_publisher(PointStamped, '/detected_objects/red', 10)
-        self.blue_pub = self.create_publisher(PointStamped, '/detected_objects/blue', 10)
-        self.green_pub = self.create_publisher(PointStamped, '/detected_objects/green', 10)
-        self.yellow_pub = self.create_publisher(PointStamped, '/detected_objects/yellow', 10)
+        self.red_pub = self.create_publisher(PoseStamped, '/detected_objects/red', 10)
+        self.blue_pub = self.create_publisher(PoseStamped, '/detected_objects/blue', 10)
+        self.green_pub = self.create_publisher(PoseStamped, '/detected_objects/green', 10)
+        self.yellow_pub = self.create_publisher(PoseStamped, '/detected_objects/yellow', 10)
 
         self.declare_parameter('red_range1_low', [0, 100, 100])
         self.declare_parameter('red_range1_high', [10, 255, 255])
@@ -98,13 +111,6 @@ class ColorDetector(Node):
             self.get_logger().warn(f'No camera position yet: {error}', throttle_duration_sec=5.0)
             return None
 
-    @staticmethod
-    def transform(transform, x, y, z):
-        point = PointStamped()
-        point.point.x, point.point.y, point.point.z = x, y, z
-        moved = do_transform_point(point, transform).point
-        return moved.x, moved.y, moved.z
-
     def picture_callback(self, image_msg, depth_msg):
         camera_to_base = self.camera_to_base(image_msg.header.frame_id)
         if camera_to_base is None:
@@ -112,10 +118,7 @@ class ColorDetector(Node):
         hsv = cv2.cvtColor(
             self.bridge.imgmsg_to_cv2(image_msg, desired_encoding='bgr8'), cv2.COLOR_BGR2HSV)
         depth = self.bridge.imgmsg_to_cv2(depth_msg, desired_encoding='32FC1')
-        position = np.array(self.transform(camera_to_base, 0.0, 0.0, 0.0))
-        axes = [np.array(self.transform(camera_to_base, *axis)) - position
-                for axis in ((1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, 0.0, 1.0))]
-        rotation = np.stack(axes, axis=1)
+        rotation, position = camera_axes(camera_to_base)
 
         blocks = []
         for color, contours in self.detector.detect_contours(hsv).items():
@@ -126,11 +129,11 @@ class ColorDetector(Node):
                     blocks.append((color, top))
 
         for color, top in self.detector.uncovered(blocks):
-            point = PointStamped()
-            point.header.stamp = image_msg.header.stamp
-            point.header.frame_id = 'base_link'
-            point.point.x, point.point.y, point.point.z = top
-            self.publishers_by_color[color].publish(point)
+            block = PoseStamped()
+            block.header.stamp = image_msg.header.stamp
+            block.header.frame_id = 'base_link'
+            block.pose.position.x, block.pose.position.y, block.pose.position.z = top
+            self.publishers_by_color[color].publish(block)
 
     def on_table(self, x, y):
         x_min, x_max = self.table_x_bounds

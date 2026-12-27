@@ -1,7 +1,8 @@
 import itertools
 import math
 
-from arduinobot_vision.products import footprint_radius, PRODUCTS, resting_pose, top_corners
+from arduinobot_vision.products import (
+    footprint_radius, measure_product, PRODUCTS, resting_pose, top_corners)
 import numpy as np
 import pytest
 
@@ -48,3 +49,43 @@ def test_top_corners_match_the_product(product, side, yaw):
     assert len(top) == 4
     for corner in expected:
         assert np.linalg.norm(top - corner, axis=1).min() < 1e-6
+
+
+K = [935.0, 0.0, 640.0, 0.0, 935.0, 480.0, 0.0, 0.0, 1.0]
+CAMERA = np.array([0.0, 1.3, 2.2])
+# Looks straight down, with the robot on the right of the picture
+ROTATION = np.array([[0.0, -1.0, 0.0], [-1.0, 0.0, 0.0], [0.0, 0.0, -1.0]])
+
+
+def seen(product, x, y, yaw, side, height=None):
+    """Return the corners in the picture and a depth image of a flat top at that height."""
+    top = np.array(top_corners(product, x, y, 0.4, yaw, side))
+    depth = np.full((960, 1280), CAMERA[2] - (height or top[0, 2]), np.float32)
+    rays = (top - CAMERA) @ ROTATION
+    return rays[:, :2] / rays[:, 2:] * 935.0 + (640.0, 480.0), depth
+
+
+@pytest.mark.parametrize('product', PRODUCTS)
+@pytest.mark.parametrize('side', [None, 0.0, math.pi / 2])
+@pytest.mark.parametrize('yaw', [0.0, 0.7, -2.5])
+def test_measures_position_and_closing_angle(product, side, yaw):
+    pixels, depth = seen(product, 0.3, 1.2, yaw, side)
+    top = np.array(top_corners(product, 0.3, 1.2, 0.4, yaw, side))
+    position, angle = measure_product(product, pixels, depth, K, ROTATION, CAMERA, 0.4)
+
+    assert position == pytest.approx([0.3, 1.2, top[0, 2]], abs=1e-3)
+    across = np.ptp(top[:, :2] @ [math.cos(angle), math.sin(angle)])
+    assert across == pytest.approx(
+        min(np.linalg.norm(top[1] - top[0]), np.linalg.norm(top[2] - top[1])), abs=1e-3)
+
+
+def test_leaves_out_products_under_the_arm():
+    pixels, depth = seen('tea_box', 0.3, 1.2, 0.0, None)
+    column = int(pixels[:, 0].min() + 0.2 * np.ptp(pixels[:, 0]))
+    depth[:, :column] = 1.0
+    assert measure_product('tea_box', pixels, depth, K, ROTATION, CAMERA, 0.4) is None
+
+
+def test_leaves_out_products_of_the_wrong_height():
+    pixels, depth = seen('tea_box', 0.3, 1.2, 0.0, None, height=0.8)
+    assert measure_product('tea_box', pixels, depth, K, ROTATION, CAMERA, 0.4) is None

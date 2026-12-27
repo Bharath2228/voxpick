@@ -6,7 +6,7 @@
 
 #include <behaviortree_cpp/bt_factory.h>
 #include <geometry_msgs/msg/point.hpp>
-#include <geometry_msgs/msg/point_stamped.hpp>
+#include <geometry_msgs/msg/pose_stamped.hpp>
 #include <rclcpp/rclcpp.hpp>
 #include <rclcpp_action/rclcpp_action.hpp>
 
@@ -51,9 +51,9 @@ public:
     color_ = requireInput<std::string>(*this, "color");
     detection_.reset();
     deadline_ = std::chrono::steady_clock::now() + 5s;
-    subscription_ = node_->create_subscription<geometry_msgs::msg::PointStamped>(
+    subscription_ = node_->create_subscription<geometry_msgs::msg::PoseStamped>(
         "/detected_objects/" + color_, 10,
-        [this](const geometry_msgs::msg::PointStamped& msg) { detection_ = msg.point; });
+        [this](const geometry_msgs::msg::PoseStamped& msg) { detection_ = msg.pose.position; });
     RCLCPP_INFO(node_->get_logger(), "FindBlock: looking for a %s block", color_.c_str());
     return BT::NodeStatus::RUNNING;
   }
@@ -79,7 +79,7 @@ public:
 
 private:
   rclcpp::Node::SharedPtr node_;
-  rclcpp::Subscription<geometry_msgs::msg::PointStamped>::SharedPtr subscription_;
+  rclcpp::Subscription<geometry_msgs::msg::PoseStamped>::SharedPtr subscription_;
   std::optional<Point> detection_;
   std::string color_;
   std::chrono::steady_clock::time_point deadline_;

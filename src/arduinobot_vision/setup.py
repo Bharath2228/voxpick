@@ -29,6 +29,7 @@ setup(
     entry_points={
         'console_scripts': [
             'color_detector = arduinobot_vision.color_detector:main',
+            'product_detector = arduinobot_vision.product_detector:main',
             'training_pictures = arduinobot_vision.training_pictures:main',
         ],
     },

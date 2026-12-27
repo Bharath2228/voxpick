@@ -1,7 +1,8 @@
 import os
 from launch import LaunchDescription
 from launch.actions import DeclareLaunchArgument
-from launch.substitutions import LaunchConfiguration
+from launch.conditions import IfCondition, UnlessCondition
+from launch.substitutions import EqualsSubstitution, LaunchConfiguration
 from launch_ros.actions import Node
 from launch_ros.parameter_descriptions import ParameterFile
 from moveit_configs_utils import MoveItConfigsBuilder
@@ -71,6 +72,9 @@ def generate_launch_description():
         "color_detector_params.yaml"
     )
 
+    # Blocks are found by color, products by the trained network
+    order_scene = EqualsSubstitution(LaunchConfiguration("scene"), "order")
+
     color_detector_node = Node(
         package="arduinobot_vision",
         executable="color_detector",
@@ -78,12 +82,21 @@ def generate_launch_description():
         # cv_bridge is built against the system NumPy 1.x, so ignore any newer
         # NumPy/OpenCV installed with pip in ~/.local
         additional_env={"PYTHONNOUSERSITE": "1"},
+        condition=UnlessCondition(order_scene),
+    )
+
+    product_detector_node = Node(
+        package="arduinobot_vision",
+        executable="product_detector",
+        parameters=[ParameterFile(scene_params), {"use_sim_time": is_sim}],
+        additional_env={"PYTHONNOUSERSITE": "1"},
+        condition=IfCondition(order_scene),
     )
 
     sort_server_node = Node(
         package="arduinobot_remote",
         executable="sort_server",
-        parameters=[{"use_sim_time": is_sim}],
+        parameters=[ParameterFile(scene_params), {"use_sim_time": is_sim}],
     )
 
     command_interpreter_node = Node(
@@ -98,6 +111,7 @@ def generate_launch_description():
         task_server_node,
         alexa_interface_node,
         color_detector_node,
+        product_detector_node,
         sort_server_node,
         command_interpreter_node,
     ])

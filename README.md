@@ -44,7 +44,7 @@ for "two coffee cans and a tea box" and have the robot pack them.
 | Package | Description |
 |---|---|
 | `arduinobot_bringup` | Top-level launch files that bring up the simulated robot. |
-| `arduinobot_description` | URDF/xacro robot description, meshes, Gazebo worlds, product models, cameras, and `ros2_control` hardware interface. |
+| `arduinobot_description` | URDF/xacro robot description, meshes, Gazebo worlds, product models, overhead camera, and `ros2_control` hardware interface. |
 | `arduinobot_controller` | Launch files and configuration for spawning `ros2_control` controllers (joint state broadcaster, arm, gripper). |
 | `arduinobot_moveit` | MoveIt configuration for motion planning. |
 | `arduinobot_msgs` | Custom action/message definitions (e.g. `ArduinobotTask`, carrying the detected blocks' positions and colors for dynamic picks). |
@@ -261,21 +261,40 @@ a `SortIntent` with an optional color. `AMAZON.StopIntent`,
 
 The next step is a robot that packs an order: it finds the right products and puts
 them in a cardboard box. `order_world.sdf` has the table, the box and four scanned
-products (credits in `src/arduinobot_description/models/CREDITS.md`):
+products (credits in `src/arduinobot_description/models/CREDITS.md`). It needs the trained
+network (see below) and has no single launch command yet, so start each part in its own
+terminal, in the workspace folder:
 ```bash
 ros2 launch arduinobot_description gazebo.launch.py world:=order_world.sdf
 ```
-This table is closer to the robot than the one with the blocks, so tell the rest of the
-stack about it:
+```bash
+ros2 launch arduinobot_controller controller.launch.py
+```
+```bash
+ros2 launch arduinobot_moveit moveit.launch.py
+```
 ```bash
 ros2 launch arduinobot_remote remote_interface.launch.py scene:=order
 ```
+Then `sort` packs everything on the table:
+```bash
+ros2 topic pub --once /voice_command std_msgs/msg/String "{data: 'sort'}"
+```
+Asking for products by name doesn't work yet.
+
+`product_detector` runs the network on the overhead camera and gets each product's name and
+the corners of its top. The depth camera adds the height, and together they give the
+position and the angle. A product that the arm partly covers is left out until the arm has
+moved away. The network runs in its own process, because PyTorch and ROS need different
+NumPy versions.
+
 Here the arm picks from above: it points the gripper straight down, turns towards the
 product at a safe height, and only then comes down. A pick (`ArduinobotTask`) can say in
-`target_angle` which way to close the fingers, and the gripper turns to match. Nothing
-measures that angle from the camera yet.
+`target_angle` which way to close the fingers, and the gripper turns to match. Pointing
+straight down it reaches about 1.5 m; for products farther away the gripper leans outward, only
+as much as needed.
 
-Color can't tell these products apart, so a neural network will. Its training
+Color can't tell these products apart, so a neural network does. Its training
 pictures come from Gazebo: each one shows products standing and lying at random
 spots, with random light and a random arm pose. Each label holds the four corners of
 a product's top, so the detector also learns how the product is turned. This saves
@@ -296,19 +315,20 @@ python3 -m venv .venv
 .venv/bin/yolo obb train model=yolo11n-obb.pt data=datasets/products/data.yaml imgsz=640 epochs=50 batch=8 device=cpu
 ```
 The pictures and the trained network are not in this repo. With 600 pictures, 50 epochs
-took 73 minutes on a laptop processor. Connecting the network to the arm and picking by
-product name come next.
+took 73 minutes on a laptop processor. `product_detector` expects the network at
+`runs/products_640/weights/best.pt`; copy yours there, or change its `network` parameter.
 
 ### Results so far
 
-All in simulation. In the picking tests, the arm was given the products' positions and
-angles; it doesn't get them from the camera yet.
+All in simulation.
 
 | Test | Result |
 |---|---|
 | Sorting the block table with the camera (28 blocks, 4 of them stacked) | 28 of 28 in the right bin |
-| Packing 12 standing products | 12 of 12 in the box |
-| Packing products turned 15 to 90 degrees, standing and lying (last three sets) | 60 of 60 in the box |
+| Packing 12 standing products, positions given | 12 of 12 in the box |
+| Packing products turned 15 to 90 degrees, standing and lying, positions given (last three sets) | 60 of 60 in the box |
+| Packing products found by the camera (6 tables, 51 products) | 50 of 51 in the box, one on its rim |
+| ...of those, products 1.51 to 1.71 m away | 15 of 15 in the box |
 | Detector: products found and named right in the 79 kept-apart pictures | 654 of 664 |
 | Detector: position and angle error | usually 1 to 2 mm and about 1 degree |
 
@@ -322,6 +342,7 @@ still counts as packed.
 |---|---|
 | Pick products from straight above | A flat gripper sweeps low over the table and hits the neighbors |
 | Stop above the table before every pick | Going there directly, the gripper pushed products about 10 cm away |
+| Lean the gripper outward for far products, as little as possible | A lean of 5 to 10 degrees adds about 20 cm of reach; more would grip turned products worse |
 | A fifth joint that turns the gripper | Without it, most picks failed once a product was turned 30 degrees |
 | Plan the whole pick before moving | An unreachable bin is found before the block is picked up |
 | Check every block pick and retry | A missed block is noticed instead of silently skipped |
@@ -355,7 +376,7 @@ cd voxpick   # the root of this repo
 source install/setup.bash
 ros2 launch arduinobot_bringup simulated_robot.launch.py
 ```
-This brings up Gazebo/Ignition with the robot (cameras, table, and blocks
+This brings up Gazebo/Ignition with the robot (overhead camera, table, and blocks
 included in the world), the `ros2_control` controllers, MoveIt + RViz, and
 the remote interface — task server, Alexa Flask backend, color detector, and
 command interpreter — all in one launch. Nothing extra to run by hand.

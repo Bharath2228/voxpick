@@ -3,7 +3,18 @@ task_server:
     table_size: [1.5, 1.2, 0.4]
     table_pose: [0.0, 1.1, 0.2]
     pick_from_above: true
+    objects: [coffee_can, coffee_jar, chocolate_powder, tea_box]
+    # All of them go in the order box
+    coffee_can_drop_zone_pose: [1.35, 1.3, 0.1]
+    coffee_jar_drop_zone_pose: [1.35, 1.3, 0.1]
+    chocolate_powder_drop_zone_pose: [1.35, 1.3, 0.1]
+    tea_box_drop_zone_pose: [1.35, 1.3, 0.1]
 
-color_detector:
+sort_server:
   ros__parameters:
+    objects: [coffee_can, coffee_jar, chocolate_powder, tea_box]
+
+product_detector:
+  ros__parameters:
+    table_top: 0.4
     table_y_bounds: [0.5, 1.7]

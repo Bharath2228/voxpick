@@ -1,6 +1,8 @@
 """The products the detector learns, and how they rest on the table."""
 import math
 
+import numpy as np
+
 # In the order of their class numbers: width, depth and height in meters
 PRODUCTS = {
     'coffee_can': (0.103, 0.103, 0.141),
@@ -8,6 +10,9 @@ PRODUCTS = {
     'chocolate_powder': (0.062, 0.107, 0.144),
     'tea_box': (0.150, 0.100, 0.148),
 }
+
+MAX_HEIGHT_ERROR = 0.02  # m, between the measured height and the product's size
+MAX_COVERED = 0.05       # share of the top that something else may cover
 
 
 def resting_pose(product, x, y, table_top, yaw, side=None):
@@ -68,3 +73,46 @@ def footprint_radius(product, lying):
     if product == 'coffee_can' and not lying:
         return width / 2
     return math.hypot(max(width, depth), height if lying else min(width, depth)) / 2
+
+
+def measure_product(product, corners, depth, k, rotation, camera_position, table_top):
+    """
+    Return the middle of a product's top in base_link and the angle to close the fingers at.
+
+    corners are the four pixels around its top. Returns None if the arm covers part of the
+    top, or if the height doesn't fit the product.
+    """
+    corners = np.asarray(corners, dtype=float)
+    fx, fy, cx, cy = k[0], k[4], k[2], k[5]
+
+    def heights(share):
+        """Heights measured in the middle part of the top."""
+        steps = np.linspace(-share / 2, share / 2, 9)
+        side, other = corners[1] - corners[0], corners[3] - corners[0]
+        pixels = np.array([corners.mean(axis=0) + a * side + b * other
+                           for a in steps for b in steps]).round().astype(int)
+        u = pixels[:, 0].clip(0, depth.shape[1] - 1)
+        v = pixels[:, 1].clip(0, depth.shape[0] - 1)
+        z = depth[v, u]
+        points = np.stack([(u - cx) / fx * z, (v - cy) / fy * z, z], axis=1)
+        found = (points @ rotation.T + camera_position)[:, 2]
+        return found[np.isfinite(found)]
+
+    middle = heights(0.3)
+    if len(middle) < 40:
+        return None
+    top = float(np.median(middle))
+    if min(abs(top - table_top - size) for size in PRODUCTS[product]) > MAX_HEIGHT_ERROR:
+        return None
+    if np.mean(heights(0.9) > top + MAX_HEIGHT_ERROR) > MAX_COVERED:
+        return None
+
+    points = []
+    for u, v in corners:
+        ray = rotation @ np.array([(u - cx) / fx, (v - cy) / fy, 1.0])
+        points.append(camera_position + ray * (top - camera_position[2]) / ray[2])
+    points = np.array(points)
+    # The fingers close along the shorter side
+    sides = points[1] - points[0], points[2] - points[1]
+    x, y, _ = min(sides, key=np.linalg.norm)
+    return (*points.mean(axis=0)[:2].tolist(), top), math.atan2(y, x)
