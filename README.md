@@ -1,12 +1,19 @@
-# 3-dof-bot
+# VoxPick: a voice-controlled robot that finds, picks and packs
 
-A ROS 2 workspace for a 5-DOF robotic arm: URDF/description, Gazebo/Ignition
-simulation, `ros2_control`-based control, MoveIt motion planning, and a
-remote/voice (Alexa) interface.
+A simulated 5-joint robot arm that finds things with a camera, picks them up and
+puts them where they belong, on a voice or text command. Built with ROS 2, Gazebo,
+MoveIt and Alexa.
+
+| What it does | State |
+|---|---|
+| Sorts 28 colored blocks into 4 bins, including stacks | Works |
+| Picks products from straight above, turning the gripper to match them | Works when it is told where they are |
+| Finds and recognizes products with a trained detector | Trained, not connected to the arm yet |
+| Packs an order into a box | In progress |
 
 ## Why this exists
 
-I started this as a straightforward "learn ROS2 by building a 3-DOF arm"
+I started this as a straightforward "learn ROS2 by building a 3-joint arm"
 project — URDF, `ros2_control`, MoveIt, the usual pipeline. Once the arm could
 move on command from Alexa, though, the 3 hardcoded poses it responded to
 started bugging me. "Pick," "sleep," "wake" — fine for a demo, but it's not
@@ -25,20 +32,24 @@ told it the table existed, a TCP point I had to remeasure three times because
 the gripper's fingertip gap moves as the fingers close. I kept detailed
 notes on all of that (and the reasoning behind each fix, not just the fix
 itself) while building it — mostly for my own learning, but it's shaped how
-I approach every bug since. This project is still growing, with more phases
-planned beyond what's in this repo today.
+I approach every bug since.
+
+The arm has grown along with the tasks. Three joints could reach a block but not
+choose the gripper's angle, so it got a wrist, and later a joint that turns the
+gripper. Now I'm moving from colored blocks to real products: the goal is to ask
+for "two coffee cans and a tea box" and have the robot pack them.
 
 ## Packages
 
 | Package | Description |
 |---|---|
 | `arduinobot_bringup` | Top-level launch files that bring up the simulated robot. |
-| `arduinobot_description` | URDF/xacro robot description, meshes, Gazebo sensors (cameras), and `ros2_control` hardware interface. |
+| `arduinobot_description` | URDF/xacro robot description, meshes, Gazebo worlds, product models, cameras, and `ros2_control` hardware interface. |
 | `arduinobot_controller` | Launch files and configuration for spawning `ros2_control` controllers (joint state broadcaster, arm, gripper). |
 | `arduinobot_moveit` | MoveIt configuration for motion planning. |
 | `arduinobot_msgs` | Custom action/message definitions (e.g. `ArduinobotTask`, carrying the detected blocks' positions and colors for dynamic picks). |
-| `arduinobot_remote` | Remote control interfaces: the Alexa skill backend, the task action server (fixed poses + MoveIt Task Constructor pick and place), the text command interpreter, and a standalone `mtc_demo`. |
-| `arduinobot_vision` | Camera-based color detection — finds the red, blue, green and yellow blocks and publishes their real-world positions. |
+| `arduinobot_remote` | Remote control interfaces: the Alexa skill backend, the task action server (fixed poses + MoveIt Task Constructor pick and place), the Behavior Tree sort server, the text command interpreter, and a standalone `mtc_demo`. |
+| `arduinobot_vision` | Finds the colored blocks with the overhead camera (color + depth) and publishes their positions. Also makes the labeled training pictures of the products. |
 | `arduinobot_cpp_examples` | Example C++ nodes. |
 
 ## Prerequisites
@@ -63,7 +74,7 @@ pip3 install flask --break-system-packages
 ## Setup
 
 ```bash
-cd 3-dof-bot   # the root of this repo
+cd voxpick   # the root of this repo
 rosdep install --from-paths src --ignore-src -r -y
 colcon build
 source install/setup.bash
@@ -130,7 +141,7 @@ needs) from a clean `osrf/ros:jazzy-desktop-full` base, so `docker build` +
 
 **Build the image** (from the repo root, where the `Dockerfile` lives):
 ```bash
-docker build -t 3-dof-bot .
+docker build -t voxpick .
 ```
 
 **Run it with GUI support**, so Gazebo/RViz actually render on your screen
@@ -143,7 +154,7 @@ docker run -it \
   --env="DISPLAY=$DISPLAY" \
   --volume="/tmp/.X11-unix:/tmp/.X11-unix:rw" \
   --device=/dev/dri:/dev/dri \
-  3-dof-bot
+  voxpick
 ```
 This drops you into a shell inside the container with ROS2 and the
 workspace already sourced (via `ros_entrypoint.sh`). From there:
@@ -162,7 +173,7 @@ docker run -it \
   --env="DISPLAY=$DISPLAY" \
   --volume="/tmp/.X11-unix:/tmp/.X11-unix:rw" \
   --device=/dev/dri:/dev/dri \
-  3-dof-bot
+  voxpick
 ```
 Testing the Alexa integration for real still needs `ngrok` and a registered
 Alexa skill (see above) — that stays a host-side workflow regardless of
@@ -266,14 +277,57 @@ measures that angle from the camera yet.
 
 Color can't tell these products apart, so a neural network will. Its training
 pictures come from Gazebo: each one shows products standing and lying at random
-spots, with random light and a random arm pose. A second camera in the same spot
-reports the exact box around each product. This saves 100 labeled pictures in
-`datasets/products`, in the format YOLO reads:
+spots, with random light and a random arm pose. Each label holds the four corners of
+a product's top, so the detector also learns how the product is turned. This saves
+100 labeled pictures in `datasets/products`, in the format YOLO reads for turned boxes
+(OBB):
 ```bash
 ros2 launch arduinobot_vision training_pictures.launch.py count:=100 seed:=1
 ```
-Use another `seed` for other tables. Training and picking by product name are not
-there yet.
+Use another `seed` for other tables. About 15% of the pictures are kept apart for testing.
+
+Training runs in its own Python environment, so it can't disturb the NumPy version ROS
+needs. It uses [Ultralytics YOLO](https://github.com/ultralytics/ultralytics) (AGPL-3.0
+license) and works without a graphics card:
+```bash
+python3 -m venv .venv
+.venv/bin/pip install torch torchvision --index-url https://download.pytorch.org/whl/cpu
+.venv/bin/pip install ultralytics
+.venv/bin/yolo obb train model=yolo11n-obb.pt data=datasets/products/data.yaml imgsz=640 epochs=50 batch=8 device=cpu
+```
+The pictures and the trained network are not in this repo. With 600 pictures, 50 epochs
+took 73 minutes on a laptop processor. Connecting the network to the arm and picking by
+product name come next.
+
+### Results so far
+
+All in simulation. In the picking tests, the arm was given the products' positions and
+angles; it doesn't get them from the camera yet.
+
+| Test | Result |
+|---|---|
+| Sorting the block table with the camera (28 blocks, 4 of them stacked) | 28 of 28 in the right bin |
+| Packing 12 standing products | 12 of 12 in the box |
+| Packing products turned 15 to 90 degrees, standing and lying (last three sets) | 60 of 60 in the box |
+| Detector: products found and named right in the 79 kept-apart pictures | 654 of 664 |
+| Detector: position and angle error | usually 1 to 2 mm and about 1 degree |
+
+Every product the detector got wrong was partly hidden behind the arm. Known gaps: lying
+cans roll away in Gazebo, so they are untested, and a product dropped on the way to the box
+still counts as packed.
+
+### Design decisions
+
+| Decision | Why |
+|---|---|
+| Pick products from straight above | A flat gripper sweeps low over the table and hits the neighbors |
+| Stop above the table before every pick | Going there directly, the gripper pushed products about 10 cm away |
+| A fifth joint that turns the gripper | Without it, most picks failed once a product was turned 30 degrees |
+| Plan the whole pick before moving | An unreachable bin is found before the block is picked up |
+| Check every block pick and retry | A missed block is noticed instead of silently skipped |
+| Train on pictures from Gazebo | The labels are free and exact |
+| Label the turned top of each product | The gripper needs its middle and its angle, not just a box around it |
+| Train at 640 pixels instead of 960 | The only failures came from the arm hiding products, which sharper pictures can't fix |
 
 ### MTC demo
 
@@ -297,7 +351,7 @@ ngrok http 5000
 
 **Terminal 2 — the ROS 2 stack:**
 ```bash
-cd 3-dof-bot   # the root of this repo
+cd voxpick   # the root of this repo
 source install/setup.bash
 ros2 launch arduinobot_bringup simulated_robot.launch.py
 ```
