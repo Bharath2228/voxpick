@@ -3,7 +3,7 @@ from pathlib import Path
 import tempfile
 
 from ament_index_python.packages import get_package_share_directory
-from arduinobot_vision.training_world import BOXES_TOPIC, make_training_world
+from arduinobot_vision.training_world import BOXES_TOPIC, camera_view, make_training_world
 from launch import LaunchDescription
 from launch.actions import (DeclareLaunchArgument, ExecuteProcess, IncludeLaunchDescription,
                             OpaqueFunction, RegisterEventHandler, SetEnvironmentVariable,
@@ -46,6 +46,7 @@ def start(context):
         parameters=[{
             'count': ParameterValue(LaunchConfiguration('count'), value_type=int),
             'seed': ParameterValue(LaunchConfiguration('seed'), value_type=int),
+            'camera': camera_view(robot),
             'output': os.path.abspath(
                 os.path.expanduser(LaunchConfiguration('output').perform(context)))}])
 

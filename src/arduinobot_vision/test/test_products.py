@@ -1,7 +1,7 @@
 import itertools
 import math
 
-from arduinobot_vision.products import footprint_radius, PRODUCTS, resting_pose
+from arduinobot_vision.products import footprint_radius, PRODUCTS, resting_pose, top_corners
 import numpy as np
 import pytest
 
@@ -33,3 +33,18 @@ def test_product_rests_on_the_table_around_its_spot(product, side, yaw):
     if product != 'coffee_can':
         reach = np.hypot(*(points[:, :2] - middle[:2]).T).max()
         assert reach <= footprint_radius(product, side is not None) + 1e-6
+
+
+@pytest.mark.parametrize('product', PRODUCTS)
+@pytest.mark.parametrize('side', [None, 0.0, math.pi / 2, math.pi, -math.pi / 2])
+@pytest.mark.parametrize('yaw', [0.0, 0.7, -2.5])
+def test_top_corners_match_the_product(product, side, yaw):
+    if product == 'coffee_can' and side is None:
+        yaw = 0.0  # it is round
+    points = corners(product, *resting_pose(product, 0.3, 1.2, 0.4, yaw, side))
+    top = points[points[:, 2] > points[:, 2].max() - 1e-6]
+    expected = np.array(top_corners(product, 0.3, 1.2, 0.4, yaw, side))
+
+    assert len(top) == 4
+    for corner in expected:
+        assert np.linalg.norm(top - corner, axis=1).min() < 1e-6

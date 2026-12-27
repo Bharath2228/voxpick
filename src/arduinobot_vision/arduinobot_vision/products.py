@@ -41,6 +41,27 @@ def resting_pose(product, x, y, table_top, yaw, side=None):
     return position, quaternion
 
 
+def top_corners(product, x, y, table_top, yaw, side=None):
+    """Return the four corners (x, y, z) of a product's top, in order around it."""
+    width, depth, height = PRODUCTS[product]
+    if side is None:
+        across, along, up = width, depth, height
+        if product == 'coffee_can':
+            yaw = 0.0  # it is round, so turning it changes nothing
+    elif product == 'coffee_can':
+        across, along, up = width, height, width
+    else:
+        across = width * abs(math.cos(side)) + depth * abs(math.sin(side))
+        along = height
+        up = width * abs(math.sin(side)) + depth * abs(math.cos(side))
+    corners = []
+    for right, forward in ((-0.5, -0.5), (0.5, -0.5), (0.5, 0.5), (-0.5, 0.5)):
+        right, forward = right * across, forward * along
+        corners.append((x + right * math.cos(yaw) - forward * math.sin(yaw),
+                        y + right * math.sin(yaw) + forward * math.cos(yaw), table_top + up))
+    return corners
+
+
 def footprint_radius(product, lying):
     """Return how far a product can reach from its middle on the table."""
     width, depth, height = PRODUCTS[product]

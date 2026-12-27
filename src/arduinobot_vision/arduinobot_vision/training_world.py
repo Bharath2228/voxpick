@@ -1,4 +1,5 @@
 """Turns order_world.sdf into a world for taking labeled training pictures."""
+import math
 import xml.etree.ElementTree as ET
 
 from arduinobot_vision.products import PRODUCTS
@@ -42,6 +43,19 @@ def make_training_world(order_world, robot_description):
 
     world.append(labeling_camera(robot_description))
     return ET.tostring(tree.getroot(), encoding='unicode')
+
+
+def camera_view(robot_description):
+    """Return where the overhead camera is (x, y, z) and its focal length in pixels."""
+    robot = ET.fromstring(robot_description)
+    camera = robot.find('.//sensor[@name="top_camera_sensor"]/camera')
+    origin = robot.find('joint[@name="top_camera_joint"]/origin')
+    roll, pitch, yaw = (float(angle) for angle in origin.get('rpy').split())
+    if max(abs(roll), abs(pitch - math.pi / 2), abs(yaw)) > 1e-3:
+        raise ValueError('The labels only work for a camera that looks straight down')
+    fov = float(camera.find('horizontal_fov').text)
+    focal = int(camera.find('image/width').text) / 2 / math.tan(fov / 2)
+    return [float(value) for value in origin.get('xyz').split()] + [focal]
 
 
 def labeling_camera(robot_description):

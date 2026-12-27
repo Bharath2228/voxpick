@@ -4,7 +4,7 @@ from pathlib import Path
 import random
 import subprocess
 
-from arduinobot_vision.products import footprint_radius, PRODUCTS, resting_pose
+from arduinobot_vision.products import footprint_radius, PRODUCTS, resting_pose, top_corners
 from arduinobot_vision.training_world import BOXES_TOPIC, COPIES, WORLD_NAME
 from builtin_interfaces.msg import Duration
 import cv2
@@ -19,6 +19,7 @@ TABLE_TOP = 0.4
 GAP = 0.01              # at least this much between two products
 LYING_SHARE = 0.5       # of the products; the others stand
 MIN_BOX_SIDE = 12       # pixels; less than that is only a sliver behind the arm
+MIN_VISIBLE = 0.25      # share of a product that must show, or it gets no label
 SETTLE_TIME = 1.5       # simulated seconds for the arm to reach its pose
 SERVICE_ATTEMPTS = 5
 ARM_JOINTS = ['joint_1', 'joint_2', 'joint_3', 'wrist_joint',
@@ -33,6 +34,8 @@ class TrainingPictures(Node):
         self.declare_parameter('count', 100)
         self.declare_parameter('seed', 1)
         self.declare_parameter('output', 'datasets/products')
+        self.declare_parameter('camera', [0.0, 1.3, 2.2, 935.0])  # x, y, z, focal length
+        self.camera = self.get_parameter('camera').value
         self.count = self.get_parameter('count').value
         self.seed = self.get_parameter('seed').value
         self.output = Path(self.get_parameter('output').value).expanduser()
@@ -40,6 +43,7 @@ class TrainingPictures(Node):
 
         self.image = None
         self.boxes = None
+        self.on_table = []      # (product, corners of its top, box in the picture)
         self.create_subscription(Image, '/arduinobot/top_camera/image', self.on_image, 1)
         self.create_subscription(Detection2DArray, f'/{BOXES_TOPIC}', self.on_boxes, 1)
         self.arm = self.create_publisher(JointTrajectory, '/arm_controller/joint_trajectory', 1)
@@ -58,6 +62,10 @@ class TrainingPictures(Node):
         for folder in ('images', 'labels'):
             for part in ('train', 'val'):
                 (self.output / folder / part).mkdir(parents=True, exist_ok=True)
+        names = ''.join(f'  {number}: {name}\n' for number, name in enumerate(PRODUCTS))
+        (self.output / 'data.yaml').write_text(  # tells YOLO what is where
+            f'path: {self.output.resolve()}\ntrain: images/train\nval: images/val\n'
+            f'names:\n{names}')
         self.get_logger().info('Waiting for the cameras and the arm')
         while rclpy.ok() and (self.image is None or self.boxes is None
                               or self.arm.get_subscription_count() == 0):
@@ -90,6 +98,7 @@ class TrainingPictures(Node):
         self.random.shuffle(names)
         on_table = self.random.randint(0, 16)
         taken = []
+        self.on_table = []
         poses = []
         for name in names:
             position, quaternion = (0.0, 0.0, -5.0), (0.0, 0.0, 0.0, 1.0)
@@ -101,15 +110,26 @@ class TrainingPictures(Node):
                 if all(math.dist(spot, other) > radius + other_radius + GAP
                        for other, other_radius in taken):
                     taken.append((spot, radius))
-                    position, quaternion = resting_pose(
-                        product, *spot, TABLE_TOP, self.random.uniform(-math.pi, math.pi),
-                        self.random_side(product) if lying else None)
+                    placed = (product, *spot, TABLE_TOP, self.random.uniform(-math.pi, math.pi),
+                              self.random_side(product) if lying else None)
+                    position, quaternion = resting_pose(*placed)
+                    self.on_table.append((product, *self.in_picture(top_corners(*placed))))
                     break
             poses.append(
                 'pose {{name: "{}", position: {{x: {}, y: {}, z: {}}}, '
                 'orientation: {{x: {}, y: {}, z: {}, w: {}}}}}'.format(
                     name, *position, *quaternion))
         self.call_gazebo('set_pose_vector', 'Pose_V', ' '.join(poses))
+
+    def in_picture(self, top):
+        """Return the pixels of a product's top corners, and the box around the whole product."""
+        def pixel(x, y, z):
+            # The camera looks straight down, with the robot on the right of the picture
+            scale = self.camera[3] / (self.camera[2] - z)
+            return (-(y - self.camera[1]) * scale, -(x - self.camera[0]) * scale)
+        corners = np.array([pixel(*corner) for corner in top])
+        everything = np.vstack([corners, [pixel(x, y, TABLE_TOP) for x, y, _ in top]])
+        return corners, (everything.min(axis=0), everything.max(axis=0))
 
     def random_side(self, product):
         if product == 'coffee_can':  # it can roll
@@ -146,18 +166,43 @@ class TrainingPictures(Node):
             rclpy.spin_once(self, timeout_sec=0.5)
         return self.image, self.boxes
 
+    def visible_products(self, boxes_msg, middle):
+        """Return (class number, top corners) of the products that show behind the arm."""
+        names = list(PRODUCTS)
+        left = list(self.on_table)
+        found = []
+        for detection in boxes_msg.detections:
+            box = detection.bbox
+            half = np.array([box.size_x, box.size_y]) / 2
+            center = np.array([box.center.position.x, box.center.position.y]) - middle
+            product = int(detection.results[0].hypothesis.class_id) - 1
+            best = None
+            for candidate in left:
+                name, _, (low, high) = candidate
+                if name == names[product]:
+                    overlap = np.clip(np.minimum(high, center + half)
+                                      - np.maximum(low, center - half), 0, None).prod()
+                    share = overlap / (4 * half.prod() + 1e-9)
+                    if best is None or share > best[0]:
+                        best = share, candidate
+            if best is None or best[0] < 0.7:
+                self.get_logger().warn(f'A {names[product]} is not where it was put')
+                continue
+            left = [candidate for candidate in left if candidate is not best[1]]
+            _, corners, (low, high) = best[1]
+            shown = 4 * half.prod() / (high - low).prod()
+            if min(2 * half) >= MIN_BOX_SIDE and shown >= MIN_VISIBLE:
+                found.append((product, corners))
+        return found
+
     def save(self, number, image_msg, boxes_msg):
         height, width = image_msg.height, image_msg.width
         picture = np.frombuffer(image_msg.data, np.uint8).reshape(height, width, 3)
+        size = np.array([width, height])
         lines = []
-        for detection in boxes_msg.detections:
-            box = detection.bbox
-            if min(box.size_x, box.size_y) < MIN_BOX_SIDE:
-                continue
-            product = int(detection.results[0].hypothesis.class_id) - 1
-            lines.append(f'{product} {box.center.position.x / width:.6f} '
-                         f'{box.center.position.y / height:.6f} '
-                         f'{box.size_x / width:.6f} {box.size_y / height:.6f}')
+        for product, corners in self.visible_products(boxes_msg, size / 2):
+            numbers = ((corners + size / 2) / size).ravel()
+            lines.append(' '.join([str(product), *(f'{number:.6f}' for number in numbers)]))
         part = 'val' if self.random.random() < VALIDATION_SHARE else 'train'
         name = f'{self.seed:03d}_{number:04d}'
         cv2.imwrite(str(self.output / 'images' / part / f'{name}.jpg'),
