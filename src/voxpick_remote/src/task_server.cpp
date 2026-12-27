@@ -74,6 +74,8 @@ constexpr double kAccelerationScale = 0.3;
 // stops them at 0.088
 constexpr double kFingersClosed = 0.02;
 constexpr double kFingersHolding = 0.035;
+// Let go this close (m) to the middle of a bin, it still lands inside
+constexpr double kInsideBin = 0.17;
 // After a missed pick, turn this far (rad) aside so the camera can see the block
 constexpr double kStepAside = 0.5;
 
@@ -799,7 +801,31 @@ private:
 
   bool isHoldingBlock()
   {
-    return std::abs(gripper_move_group_->getCurrentState()->getVariablePosition("joint_4")) > kFingersHolding;
+    const auto state = gripper_move_group_->getCurrentState();
+    // Without a reading there is no reason to call it empty
+    return !state || std::abs(state->getVariablePosition("joint_4")) > kFingersHolding;
+  }
+
+  // Carries the block to the bin and lets go. Sets dropped if it slipped out before the bin:
+  // the fingers then close, while a normal release only opens them further.
+  bool place(const Solution& solution, const std::vector<double>& bin, const std::function<bool()>& is_canceling,
+             bool& dropped)
+  {
+    bool empty = false;
+    return executeSolution(solution, [&] {
+      if (!empty && !isHoldingBlock()) {
+        const auto state = arm_move_group_->getCurrentState();
+        if (!state) {
+          return is_canceling();
+        }
+        empty = true;
+        const Eigen::Vector3d gripper = state->getGlobalLinkTransform("gripper_tcp").translation();
+        dropped = std::hypot(gripper.x() - bin[0], gripper.y() - bin[1]) > kInsideBin;
+        RCLCPP_WARN(get_logger(), "Lost the block at (%.2f, %.2f)%s", gripper.x(), gripper.y(),
+                    dropped ? "" : ", above the bin");
+      }
+      return is_canceling();
+    });
   }
 
   // Turns the raised arm away from the block it just missed
@@ -1064,8 +1090,8 @@ private:
 
     setCarriedColor(target_color[nearest_index]);
     const auto is_canceling = [&] { return goal_handle->is_canceling(); };
-    auto [pick, place] = splitBeforeBin(*task);
-    bool executed = executeSolution(pick, is_canceling);
+    const auto [to_block, to_bin] = splitBeforeBin(*task);
+    bool executed = executeSolution(to_block, is_canceling);
     if (executed && !isHoldingBlock()) {
       RCLCPP_WARN(get_logger(), "The gripper is empty, not going to the bin");
       result->empty_gripper = true;
@@ -1073,7 +1099,10 @@ private:
       executed = false;
       stepAside(is_canceling);
     }
-    executed = executed && executeSolution(place, is_canceling);
+    // After a drop the arm still goes on to the bin, where it doesn't hide the table
+    bool dropped = false;
+    executed = executed && place(to_bin, drop_pose_it->second, is_canceling, dropped) && !dropped;
+    result->dropped = dropped;
     if (executed) {
       last_miss_ = LastMiss{};
       ++dropped_[drop_pose_it->second];

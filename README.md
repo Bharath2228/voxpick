@@ -273,7 +273,9 @@ ros2 topic pub --once /voice_command std_msgs/msg/String "{data: 'two coffee can
 `sort` or `pack everything` packs the whole table, and `stop` ends an order. The products are
 coffee cans, coffee jars, chocolate powder and tea boxes. The robot doesn't guess: if it
 doesn't understand a word, or a number is missing, it says so and picks nothing. If the table
-runs out of a product, it packs what is there and reports what is missing.
+runs out of a product, it packs what is there and reports what is missing. If a product slips
+out of the gripper on the way to the box, it doesn't count: the robot picks another one. After
+three drops in a row it stops.
 
 To order by voice, add an intent to the skill in the Alexa Developer Console (**Build** tab):
 
@@ -348,8 +350,7 @@ All in simulation.
 | Detector: position and angle error | usually 1 to 2 mm and about 1 degree |
 
 Every product the detector got wrong was partly hidden behind the arm. Known gaps: lying
-cans roll away in Gazebo, so they are untested, and a product dropped on the way to the box
-still counts as packed.
+cans roll away in Gazebo, so they are untested.
 
 ### Design decisions
 

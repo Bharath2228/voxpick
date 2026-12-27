@@ -23,7 +23,8 @@ T requireInput(const BT::TreeNode& tree_node, const std::string& port)
 }
 
 // Sends the pick to task_server and stays RUNNING until the result arrives. Also SUCCESS,
-// with empty = true, if the arm made the pick but the gripper held nothing. If other blocks
+// with empty = true, if the arm made the pick but the gripper held nothing, and with
+// dropped = true if it lost the block on the way to the bin. If other blocks
 // are in the way it fails with blocked = true, and fails at once while blocked stays true.
 class PickAndPlace : public BT::StatefulActionNode
 {
@@ -42,7 +43,7 @@ public:
     return {BT::InputPort<std::string>("color"), BT::InputPort<geometry_msgs::msg::Point>("position"),
             BT::InputPort<double>("angle", "see target_angle in VoxpickTask"),
             BT::InputPort<bool>("allow_contact", false, "see VoxpickTask"), BT::BidirectionalPort<bool>("blocked"),
-            BT::OutputPort<bool>("empty")};
+            BT::OutputPort<bool>("empty"), BT::OutputPort<bool>("dropped")};
   }
 
   BT::NodeStatus onStart() override
@@ -65,10 +66,11 @@ public:
       return BT::NodeStatus::RUNNING;
     }
     RCLCPP_INFO(node_->get_logger(), "%s: finished -> %s%s", name().c_str(), BT::toStr(outcome_).c_str(),
-                blocked_ ? " (blocked)" : empty_ ? " (gripper empty)" : "");
+                blocked_ ? " (blocked)" : empty_ ? " (gripper empty)" : dropped_ ? " (dropped)" : "");
     // Trees that don't use these ports leave them unconnected
     (void)setOutput("blocked", blocked_);
     (void)setOutput("empty", empty_);
+    (void)setOutput("dropped", dropped_);
     return outcome_;
   }
 
@@ -104,6 +106,7 @@ private:
   {
     blocked_ = false;
     empty_ = false;
+    dropped_ = false;
     goal_handle_.reset();
     outcome_ = BT::NodeStatus::RUNNING;
 
@@ -119,7 +122,8 @@ private:
       const bool ok = result.code == rclcpp_action::ResultCode::SUCCEEDED && result.result->success;
       blocked_ = result.result->blocked;
       empty_ = result.result->empty_gripper;
-      outcome_ = ok || empty_ ? BT::NodeStatus::SUCCESS : BT::NodeStatus::FAILURE;
+      dropped_ = result.result->dropped;
+      outcome_ = ok || empty_ || dropped_ ? BT::NodeStatus::SUCCESS : BT::NodeStatus::FAILURE;
     };
     client_->async_send_goal(goal, options);
     RCLCPP_INFO(node_->get_logger(), "%s: goal sent -> RUNNING", name().c_str());
@@ -129,7 +133,7 @@ private:
   rclcpp_action::Client<Task>::SharedPtr client_;
   GoalHandle::SharedPtr goal_handle_;
   BT::NodeStatus outcome_ = BT::NodeStatus::IDLE;
-  bool blocked_ = false, empty_ = false;
+  bool blocked_ = false, empty_ = false, dropped_ = false;
 };
 
 // Moves the arm out of the overhead camera's view

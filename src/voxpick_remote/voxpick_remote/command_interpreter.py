@@ -107,10 +107,12 @@ class CommandInterpreter(Node):
             self.packed.append(f'{result.sorted} products')
             if result.skipped:
                 self.missing.append(f'{result.skipped} that could not be picked')
+            if result.lost:
+                self.missing.append(f'{result.lost} that fell off the table')
         else:
             if result.sorted:
                 self.packed.append(spoken(goal.color, result.sorted))
-            missing = result.skipped if goal.limit == ALL else goal.limit - result.sorted
+            missing = result.skipped + result.lost if goal.limit == ALL else goal.limit - result.sorted
             if missing > 0:
                 self.missing.append(spoken(goal.color, missing))
             elif not result.sorted:
@@ -161,6 +163,8 @@ class CommandInterpreter(Node):
             return
         name = 'Pick' if goal.limit == 1 else 'Sort'
         counts = f'{result.sorted} sorted, {result.missed} missed picks, {result.skipped} skipped'
+        if result.lost:
+            counts += f', {result.lost} fell off the table'
 
         if response.status == GoalStatus.STATUS_CANCELED:
             message = f'{name} stopped: {counts}'
@@ -172,6 +176,8 @@ class CommandInterpreter(Node):
             message = f'Picked the {goal.color} block'
         elif result.skipped:
             message = f'Gave up on the {goal.color} block'
+        elif result.lost:
+            message = f'Dropped the {goal.color} block off the table'
         else:
             message = f'No {goal.color} block on the table'
         self.get_logger().info(message)

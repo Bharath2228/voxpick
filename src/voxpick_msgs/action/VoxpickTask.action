@@ -14,6 +14,7 @@ bool allow_contact      # pick even if the gripper may brush blocks of about the
 bool success
 bool blocked            # nothing moved: other blocks are in the way
 bool empty_gripper      # the pick missed, so the arm did not go to the bin
+bool dropped            # it slipped out on the way to the bin
 ---
 # Feedback
 int32 percentage

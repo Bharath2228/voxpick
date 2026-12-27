@@ -47,8 +47,9 @@ static const char* kTreeXml = R"(
             <RetryUntilSuccessful num_attempts="3">
               <Sequence>
                 <PickAndPlace color="{color}" position="{target}" angle="{angle}" allow_contact="{allow_contact}"
-                              blocked="{blocked}" empty="{empty}"/>
-                <CheckBlockGone color="{color}" others="{others}" position="{target}" angle="{angle}" empty="{empty}"/>
+                              blocked="{blocked}" empty="{empty}" dropped="{dropped}"/>
+                <CheckBlockGone color="{color}" others="{others}" position="{target}" angle="{angle}" empty="{empty}"
+                                dropped="{dropped}"/>
               </Sequence>
             </RetryUntilSuccessful>
             <LeaveForLater color="{color}" position="{target}" allow_contact="{allow_contact}" blocked="{blocked}"/>
@@ -86,6 +87,7 @@ constexpr double kNeighborRadius = 0.35;
 // and look.
 constexpr auto kRecent = 500ms;
 constexpr int kMinSightings = 2;     // fewer than this is noise
+constexpr int kMaxDrops = 3;          // this many in a row: something is wrong, so stop
 constexpr double kClearOfTable = 0.9;  // both tables end 0.75 m to the side
 constexpr auto kEmptyCheck = 1000ms;  // keep looking this long before calling the table empty
 
@@ -123,6 +125,29 @@ struct Waiting
       blocks->erase(std::remove_if(blocks->begin(), blocks->end(),
                                    [&](const Block& b) { return distance(b.position, picked) < kNeighborRadius; }),
                     blocks->end());
+    }
+  }
+};
+
+// Blocks that slipped out of the gripper on the way to a bin
+struct Drops
+{
+  struct Drop
+  {
+    std::string color;
+    Blocks others;  // what else was on the table
+  };
+  std::vector<Drop> missing;
+  int in_a_row = 0;
+
+  // A block that was not there before the drop is the dropped one
+  void found(const Block& block)
+  {
+    const auto drop = std::find_if(missing.begin(), missing.end(), [&](const Drop& d) {
+      return d.color == block.color && !contains(d.others, block);
+    });
+    if (drop != missing.end()) {
+      missing.erase(drop);
     }
   }
 };
@@ -208,8 +233,9 @@ class FindNextBlock : public BT::StatefulActionNode
 {
 public:
   FindNextBlock(const std::string& name, const BT::NodeConfig& config, rclcpp::Node::SharedPtr node,
-                std::shared_ptr<Camera> camera, std::shared_ptr<tf2_ros::Buffer> tf, std::shared_ptr<Waiting> waiting)
-    : StatefulActionNode(name, config), node_(node), camera_(camera), tf_(tf), waiting_(waiting)
+                std::shared_ptr<Camera> camera, std::shared_ptr<tf2_ros::Buffer> tf, std::shared_ptr<Drops> drops,
+                std::shared_ptr<Waiting> waiting)
+    : StatefulActionNode(name, config), node_(node), camera_(camera), tf_(tf), drops_(drops), waiting_(waiting)
   {
   }
 
@@ -263,6 +289,7 @@ public:
     }
 
     const Block target = *next;
+    drops_->found(target);
     RCLCPP_INFO(node_->get_logger(), "FindNextBlock: %zu blocks seen, next is %s at (%.2f, %.2f), top at %.2f",
                 others.size(), target.color.c_str(), target.position.x, target.position.y, target.position.z);
     if (allow_contact) {
@@ -284,19 +311,22 @@ private:
   rclcpp::Node::SharedPtr node_;
   std::shared_ptr<Camera> camera_;
   std::shared_ptr<tf2_ros::Buffer> tf_;
+  std::shared_ptr<Drops> drops_;
   std::shared_ptr<Waiting> waiting_;
   std::chrono::steady_clock::time_point deadline_;
 };
 
 // Checks the table after a pick. A block of the target's color that is not one of the others
-// must be the target: the pick missed, so update its position for the next attempt.
+// must be the target: the pick missed, so update its position for the next attempt. After a
+// drop there is nothing to retry here: SUCCESS, uncounted, and the sort picks the next one.
 class CheckBlockGone : public BT::SyncActionNode
 {
 public:
   CheckBlockGone(const std::string& name, const BT::NodeConfig& config, rclcpp::Node::SharedPtr node,
                  std::shared_ptr<Camera> camera, std::shared_ptr<int> sorted, std::shared_ptr<int> missed,
-                 std::shared_ptr<Waiting> waiting)
-    : SyncActionNode(name, config), node_(node), camera_(camera), sorted_(sorted), missed_(missed), waiting_(waiting)
+                 std::shared_ptr<Drops> drops, std::shared_ptr<Waiting> waiting)
+    : SyncActionNode(name, config), node_(node), camera_(camera), sorted_(sorted), missed_(missed), drops_(drops),
+      waiting_(waiting)
   {
   }
 
@@ -304,7 +334,8 @@ public:
   {
     return {BT::InputPort<std::string>("color"), BT::InputPort<Blocks>("others"),
             BT::BidirectionalPort<Point>("position"), BT::OutputPort<double>("angle"),
-            BT::InputPort<bool>("empty", "the gripper held nothing")};
+            BT::InputPort<bool>("empty", "the gripper held nothing"),
+            BT::InputPort<bool>("dropped", "it slipped out on the way to the bin")};
   }
 
   BT::NodeStatus tick() override
@@ -312,6 +343,15 @@ public:
     const auto color = requireInput<std::string>(*this, "color");
     const auto others = requireInput<Blocks>(*this, "others");
     const auto target = requireInput<Point>(*this, "position");
+
+    if (requireInput<bool>(*this, "dropped")) {
+      ++*missed_;
+      ++drops_->in_a_row;
+      drops_->missing.push_back({color, others});
+      waiting_->clearNear(target);
+      RCLCPP_WARN(node_->get_logger(), "CheckBlockGone: the %s block was dropped, so it doesn't count", color.c_str());
+      return BT::NodeStatus::SUCCESS;
+    }
 
     // Before the first pick the arm can hide blocks near the target. If the gripper held the
     // target, a block that shows up beside its spot is one of those.
@@ -342,6 +382,7 @@ public:
       return BT::NodeStatus::FAILURE;
     }
     ++*sorted_;
+    drops_->in_a_row = 0;
     waiting_->clearNear(target);
     RCLCPP_INFO(node_->get_logger(), "CheckBlockGone: the %s block has left the table", color.c_str());
     return BT::NodeStatus::SUCCESS;
@@ -351,6 +392,7 @@ private:
   rclcpp::Node::SharedPtr node_;
   std::shared_ptr<Camera> camera_;
   std::shared_ptr<int> sorted_, missed_;
+  std::shared_ptr<Drops> drops_;
   std::shared_ptr<Waiting> waiting_;
 };
 
@@ -432,6 +474,10 @@ public:
       pick_client_(rclcpp_action::create_client<PickAndPlace::Task>(node, "task_server"))
   {
     factory_.registerSimpleCondition("BelowLimit", [this](BT::TreeNode&) {
+      if (drops_->in_a_row >= kMaxDrops) {
+        RCLCPP_ERROR(node_->get_logger(), "Dropped %d in a row, stopping", kMaxDrops);
+        return BT::NodeStatus::FAILURE;
+      }
       const int limit = goal_handle_->get_goal()->limit;
       return limit <= 0 || *sorted_ < limit ? BT::NodeStatus::SUCCESS : BT::NodeStatus::FAILURE;
     });
@@ -442,9 +488,9 @@ public:
                                                                        : BT::NodeStatus::FAILURE;
     });
     factory_.registerNodeType<ClearView>("ClearView", node_, pick_client_);
-    factory_.registerNodeType<FindNextBlock>("FindNextBlock", node_, camera_, tf_, waiting_);
+    factory_.registerNodeType<FindNextBlock>("FindNextBlock", node_, camera_, tf_, drops_, waiting_);
     factory_.registerNodeType<PickAndPlace>("PickAndPlace", node_, pick_client_);
-    factory_.registerNodeType<CheckBlockGone>("CheckBlockGone", node_, camera_, sorted_, missed_, waiting_);
+    factory_.registerNodeType<CheckBlockGone>("CheckBlockGone", node_, camera_, sorted_, missed_, drops_, waiting_);
     factory_.registerNodeType<LeaveForLater>("LeaveForLater", node_, waiting_);
     factory_.registerNodeType<SkipBlock>("SkipBlock", node_);
 
@@ -474,6 +520,10 @@ public:
       return;
     }
     if (tree_.tickOnce() != BT::NodeStatus::RUNNING) {
+      if (drops_->in_a_row >= kMaxDrops) {
+        finish("stopped", [this](auto result) { goal_handle_->abort(result); });
+        return;
+      }
       finish("finished", [this](auto result) { goal_handle_->succeed(result); });
     }
   }
@@ -527,6 +577,7 @@ private:
   {
     *sorted_ = 0;
     *missed_ = 0;
+    *drops_ = Drops{};
     *waiting_ = Waiting{};
     blackboard_ = BT::Blackboard::create();
     blackboard_->set("only_color", goal_handle->get_goal()->color);
@@ -542,8 +593,9 @@ private:
     result->sorted = *sorted_;
     result->missed = *missed_;
     result->skipped = blackboard_->get<Blocks>("skipped").size() + waiting_->hopeless.size();
-    RCLCPP_INFO(node_->get_logger(), "Sort %s: %d sorted, %d missed picks, %d skipped", how, result->sorted,
-                result->missed, result->skipped);
+    result->lost = drops_->missing.size();
+    RCLCPP_INFO(node_->get_logger(), "Sort %s: %d sorted, %d missed picks, %d skipped, %d lost", how, result->sorted,
+                result->missed, result->skipped, result->lost);
     report(result);
     goal_handle_.reset();
   }
@@ -557,6 +609,7 @@ private:
   rclcpp_action::Server<SortTable>::SharedPtr server_;
   std::shared_ptr<int> sorted_ = std::make_shared<int>(0);
   std::shared_ptr<int> missed_ = std::make_shared<int>(0);
+  std::shared_ptr<Drops> drops_ = std::make_shared<Drops>();
   std::shared_ptr<Waiting> waiting_ = std::make_shared<Waiting>();
   BT::BehaviorTreeFactory factory_;
   BT::Blackboard::Ptr blackboard_;

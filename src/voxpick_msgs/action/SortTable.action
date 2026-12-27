@@ -6,5 +6,6 @@ int32 limit   # stop once this many are picked; 0 picks all of them
 int32 sorted
 int32 missed   # picks that had to be repeated
 int32 skipped  # blocks given up on
+int32 lost     # dropped on the way and not found on the table again
 ---
 # Feedback
