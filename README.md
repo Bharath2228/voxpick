@@ -5,13 +5,9 @@
 A simulated 5-joint robot arm that sees its table with a depth camera, plans its own moves and
 takes orders by voice (Alexa) or text. Built with ROS 2, Gazebo and MoveIt 2.
 
-| | The robot at work (Gazebo) | What it detects (RViz) |
-|---|---|---|
-| **Packing an order** | [![The arm packs two coffee cans and a tea box](docs/media/order_gazebo.gif)](docs/media/gazebo_order.mp4) | [![The detected products with their names](docs/media/order_rviz.gif)](docs/media/rviz_order.mp4) |
-| **Sorting blocks** | [![The arm sorts colored blocks into bins](docs/media/blocks_gazebo.gif)](docs/media/gazebo_blocks.mp4) | [![The detected blocks with their colors](docs/media/blocks_rviz.gif)](docs/media/rviz_blocks.mp4) |
+<a href="docs/media/gazebo_order.mp4"><img src="docs/media/order_gazebo.gif" width="700" alt="The arm packs two coffee cans and a tea box in Gazebo"></a>
 
-Click a preview for the full video. The orders are shown at 1.5x speed, the blocks at 2x. One more
-video: [packing 12 products, some of them lying down](docs/media/gazebo_mixed.mp4).
+*Packing "two coffee cans and a tea box" (1.5x speed). Click any preview for the full video.*
 
 ## The story: from colored blocks to products
 
@@ -19,6 +15,10 @@ video: [packing 12 products, some of them lying down](docs/media/gazebo_mixed.mp
 into four bins, one for each color. A depth camera above the table shows the color, the place and the
 height of every block, so the arm can even take stacks apart from the top. After every pick it looks
 again, and if it missed a block, it tries again.
+
+<a href="docs/media/gazebo_blocks.mp4"><img src="docs/media/blocks_gazebo.gif" width="600" alt="The arm sorts colored blocks into bins in Gazebo"></a>
+
+*Sorting the blocks (2x speed)*
 
 **Then came real products.** Color was no longer enough: a coffee jar and a tea box are both green.
 Products also lie on their side or stand at an angle. So I trained a neural network to recognize them,
@@ -34,6 +34,8 @@ and gave the arm a joint that turns the gripper to fit each one.
 5. **It doesn't guess:** if it doesn't understand a word, it picks nothing and asks. If a product runs
    out, it packs the rest and reports what is missing.
 
+Another video shows it [packing 12 products, some of them lying down](docs/media/gazebo_mixed.mp4).
+
 ## How it works
 
 ```mermaid
@@ -46,6 +48,18 @@ flowchart LR
     F --> G["Robot arm<br>in Gazebo"]
     G -. "camera and gripper check" .-> C
 ```
+
+This is what the robot detects while it packs an order, shown in RViz:
+
+<a href="docs/media/rviz_order.mp4"><img src="docs/media/order_rviz.gif" width="600" alt="The detected products with their names in RViz"></a>
+
+<details>
+<summary>Show the same for the colored blocks</summary>
+<br>
+
+<a href="docs/media/rviz_blocks.mp4"><img src="docs/media/blocks_rviz.gif" width="600" alt="The detected blocks with their colors in RViz"></a>
+
+</details>
 
 Products are recognized by a YOLO11 network that I trained further on pictures made in Gazebo. How
 each part works, and why I built it that way, is in **[docs/details.md](docs/details.md)**.
