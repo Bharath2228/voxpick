@@ -1,4 +1,5 @@
-# Goal: tasks 0, 1 and 2 are fixed poses; task 3 picks the nearest of the targets
+# Goal: tasks 0, 1 and 2 are fixed poses; task 3 picks the nearest of the targets; task 4
+# moves the arm out of the overhead camera's view
 int32 task_number
 float64[] target_x      # middle of the block's top face, in base_link
 float64[] target_y

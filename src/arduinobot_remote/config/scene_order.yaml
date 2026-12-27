@@ -14,6 +14,10 @@ sort_server:
   ros__parameters:
     objects: [coffee_can, coffee_jar, chocolate_powder, tea_box]
 
+command_interpreter:
+  ros__parameters:
+    takes_orders: true
+
 product_detector:
   ros__parameters:
     table_top: 0.4

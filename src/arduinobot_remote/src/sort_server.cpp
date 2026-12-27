@@ -29,14 +29,20 @@ using Point = geometry_msgs::msg::Point;
 
 // The loop ends when enough blocks were handled, or when FindNextBlock finds none
 static const char* kTreeXml = R"(
-<root BTCPP_format="4">
+<root BTCPP_format="4" main_tree_to_execute="SortTable">
   <BehaviorTree ID="SortTable">
     <Inverter>
       <KeepRunningUntilFailure>
         <Sequence>
           <BelowLimit/>
-          <FindNextBlock only_color="{only_color}" skipped="{skipped}" color="{color}" position="{target}" angle="{angle}" others="{others}"
-                         allow_contact="{allow_contact}" blocked="{blocked}"/>
+          <Fallback>
+            <SubTree ID="Find" _autoremap="true"/>
+            <Sequence>
+              <ArmHidesTable/>
+              <ClearView/>
+              <SubTree ID="Find" _autoremap="true"/>
+            </Sequence>
+          </Fallback>
           <Fallback>
             <RetryUntilSuccessful num_attempts="3">
               <Sequence>
@@ -51,6 +57,10 @@ static const char* kTreeXml = R"(
         </Sequence>
       </KeepRunningUntilFailure>
     </Inverter>
+  </BehaviorTree>
+  <BehaviorTree ID="Find">
+    <FindNextBlock only_color="{only_color}" skipped="{skipped}" color="{color}" position="{target}" angle="{angle}" others="{others}"
+                   allow_contact="{allow_contact}" blocked="{blocked}"/>
   </BehaviorTree>
 </root>
 )";
@@ -76,6 +86,7 @@ constexpr double kNeighborRadius = 0.35;
 // and look.
 constexpr auto kRecent = 500ms;
 constexpr int kMinSightings = 2;     // fewer than this is noise
+constexpr double kClearOfTable = 0.9;  // both tables end 0.75 m to the side
 constexpr auto kEmptyCheck = 1000ms;  // keep looking this long before calling the table empty
 
 double distance(const Point& a, const Point& b)
@@ -422,9 +433,15 @@ public:
   {
     factory_.registerSimpleCondition("BelowLimit", [this](BT::TreeNode&) {
       const int limit = goal_handle_->get_goal()->limit;
-      const int handled = *sorted_ + static_cast<int>(blackboard_->get<Blocks>("skipped").size());
-      return limit <= 0 || handled < limit ? BT::NodeStatus::SUCCESS : BT::NodeStatus::FAILURE;
+      return limit <= 0 || *sorted_ < limit ? BT::NodeStatus::SUCCESS : BT::NodeStatus::FAILURE;
     });
+    // Above a bin the arm is out of the camera's view
+    factory_.registerSimpleCondition("ArmHidesTable", [this](BT::TreeNode&) {
+      const auto gripper = tf_->lookupTransform("base_link", "gripper_tcp", tf2::TimePointZero);
+      return std::abs(gripper.transform.translation.x) < kClearOfTable ? BT::NodeStatus::SUCCESS
+                                                                       : BT::NodeStatus::FAILURE;
+    });
+    factory_.registerNodeType<ClearView>("ClearView", node_, pick_client_);
     factory_.registerNodeType<FindNextBlock>("FindNextBlock", node_, camera_, tf_, waiting_);
     factory_.registerNodeType<PickAndPlace>("PickAndPlace", node_, pick_client_);
     factory_.registerNodeType<CheckBlockGone>("CheckBlockGone", node_, camera_, sorted_, missed_, waiting_);

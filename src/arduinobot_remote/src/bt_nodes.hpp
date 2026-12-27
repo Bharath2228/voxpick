@@ -50,6 +50,40 @@ public:
     if (getInput<bool>("blocked").value_or(false)) {
       return BT::NodeStatus::FAILURE;
     }
+    send(makeGoal());
+    return BT::NodeStatus::RUNNING;
+  }
+
+  BT::NodeStatus onRunning() override
+  {
+    if (outcome_ == BT::NodeStatus::RUNNING) {
+      if (!client_->action_server_is_ready()) {
+        RCLCPP_ERROR(node_->get_logger(), "%s: task_server is gone -> FAILURE", name().c_str());
+        return BT::NodeStatus::FAILURE;
+      }
+      RCLCPP_INFO_THROTTLE(node_->get_logger(), *node_->get_clock(), 2000, "%s: still RUNNING", name().c_str());
+      return BT::NodeStatus::RUNNING;
+    }
+    RCLCPP_INFO(node_->get_logger(), "%s: finished -> %s%s", name().c_str(), BT::toStr(outcome_).c_str(),
+                blocked_ ? " (blocked)" : empty_ ? " (gripper empty)" : "");
+    // Trees that don't use these ports leave them unconnected
+    (void)setOutput("blocked", blocked_);
+    (void)setOutput("empty", empty_);
+    return outcome_;
+  }
+
+  void onHalted() override
+  {
+    if (goal_handle_ && outcome_ == BT::NodeStatus::RUNNING) {
+      RCLCPP_WARN(node_->get_logger(), "%s: halted, canceling the pick", name().c_str());
+      auto cancel = client_->async_cancel_goal(goal_handle_);
+      rclcpp::spin_until_future_complete(node_, cancel, std::chrono::seconds(3));
+    }
+  }
+
+protected:
+  virtual Task::Goal makeGoal()
+  {
     const auto position = requireInput<geometry_msgs::msg::Point>(*this, "position");
 
     Task::Goal goal;
@@ -62,7 +96,12 @@ public:
       goal.target_angle = {*angle};
     }
     goal.allow_contact = getInput<bool>("allow_contact").value_or(false);
+    return goal;
+  }
 
+private:
+  void send(const Task::Goal& goal)
+  {
     blocked_ = false;
     empty_ = false;
     goal_handle_.reset();
@@ -72,7 +111,7 @@ public:
     options.goal_response_callback = [this](const GoalHandle::SharedPtr& handle) {
       goal_handle_ = handle;
       if (!handle) {
-        RCLCPP_ERROR(node_->get_logger(), "PickAndPlace: goal rejected");
+        RCLCPP_ERROR(node_->get_logger(), "%s: goal rejected", name().c_str());
         outcome_ = BT::NodeStatus::FAILURE;
       }
     };
@@ -83,41 +122,29 @@ public:
       outcome_ = ok || empty_ ? BT::NodeStatus::SUCCESS : BT::NodeStatus::FAILURE;
     };
     client_->async_send_goal(goal, options);
-    RCLCPP_INFO(node_->get_logger(), "PickAndPlace: goal sent -> RUNNING");
-    return BT::NodeStatus::RUNNING;
+    RCLCPP_INFO(node_->get_logger(), "%s: goal sent -> RUNNING", name().c_str());
   }
 
-  BT::NodeStatus onRunning() override
-  {
-    if (outcome_ == BT::NodeStatus::RUNNING) {
-      if (!client_->action_server_is_ready()) {
-        RCLCPP_ERROR(node_->get_logger(), "PickAndPlace: task_server is gone -> FAILURE");
-        return BT::NodeStatus::FAILURE;
-      }
-      RCLCPP_INFO_THROTTLE(node_->get_logger(), *node_->get_clock(), 2000, "PickAndPlace: still RUNNING");
-      return BT::NodeStatus::RUNNING;
-    }
-    RCLCPP_INFO(node_->get_logger(), "PickAndPlace: finished -> %s%s", BT::toStr(outcome_).c_str(),
-                blocked_ ? " (blocked)" : empty_ ? " (gripper empty)" : "");
-    // Trees that don't use these ports leave them unconnected
-    (void)setOutput("blocked", blocked_);
-    (void)setOutput("empty", empty_);
-    return outcome_;
-  }
-
-  void onHalted() override
-  {
-    if (goal_handle_ && outcome_ == BT::NodeStatus::RUNNING) {
-      RCLCPP_WARN(node_->get_logger(), "PickAndPlace: halted, canceling the pick");
-      auto cancel = client_->async_cancel_goal(goal_handle_);
-      rclcpp::spin_until_future_complete(node_, cancel, std::chrono::seconds(3));
-    }
-  }
-
-private:
   rclcpp::Node::SharedPtr node_;
   rclcpp_action::Client<Task>::SharedPtr client_;
   GoalHandle::SharedPtr goal_handle_;
   BT::NodeStatus outcome_ = BT::NodeStatus::IDLE;
   bool blocked_ = false, empty_ = false;
+};
+
+// Moves the arm out of the overhead camera's view
+class ClearView : public PickAndPlace
+{
+public:
+  using PickAndPlace::PickAndPlace;
+
+  static BT::PortsList providedPorts() { return {}; }
+
+protected:
+  Task::Goal makeGoal() override
+  {
+    Task::Goal goal;
+    goal.task_number = 4;
+    return goal;
+  }
 };

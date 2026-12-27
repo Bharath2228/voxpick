@@ -247,7 +247,7 @@ private:
     RCLCPP_INFO(get_logger(), "Received goal request with task_number %d", goal->task_number);
     (void)uuid;
     // A fixed pose would take the arm away in the middle of the pick
-    if (goal->task_number != 3 && pickingNow()) {
+    if (goal->task_number < 3 && pickingNow()) {
       RCLCPP_WARN(get_logger(), "Busy picking, ignoring task_number %d", goal->task_number);
       return rclcpp_action::GoalResponse::REJECT;
     }
@@ -271,7 +271,7 @@ private:
   void acceptedCallback(
       const std::shared_ptr<rclcpp_action::ServerGoalHandle<arduinobot_msgs::action::ArduinobotTask>> goal_handle)
   {
-    if (goal_handle->get_goal()->task_number == 3) {
+    if (goal_handle->get_goal()->task_number >= 3) {
       ++running_picks_;
     }
     // this needs to return quickly to avoid blocking the executor, so spin up a new thread
@@ -805,6 +805,72 @@ private:
     executeSolution(solution, is_canceling);
   }
 
+  // Raises the arm and waits above a bin, so the camera sees the whole table
+  void clearView(const std::shared_ptr<rclcpp_action::ServerGoalHandle<arduinobot_msgs::action::ArduinobotTask>> goal_handle)
+  {
+    auto result = std::make_shared<arduinobot_msgs::action::ArduinobotTask::Result>();
+    const auto now = arm_move_group_->getCurrentState();
+    const Eigen::Vector3d gripper = now->getGlobalLinkTransform("gripper_tcp").translation();
+    const auto& bin = drop_zone_poses_.begin()->second;
+    const auto above_bin = solvePositionIK(bin[0], bin[1], bin[2] + kAboveBinHeight);
+
+    auto direct = std::make_shared<mtc::solvers::JointInterpolationPlanner>();
+    auto planner = std::make_shared<mtc::solvers::PipelinePlanner>(shared_from_this());
+    for (const mtc::solvers::PlannerInterfacePtr& solver :
+         {mtc::solvers::PlannerInterfacePtr(direct), mtc::solvers::PlannerInterfacePtr(planner)}) {
+      solver->setMaxVelocityScalingFactor(kVelocityScale);
+      solver->setMaxAccelerationScalingFactor(kAccelerationScale);
+    }
+    auto either = std::make_shared<mtc::solvers::MultiPlanner>();
+    either->push_back(direct);
+    either->push_back(planner);
+
+    mtc::Task task;
+    task.stages()->setName("clear the view");
+    task.setRobotModel(arm_move_group_->getRobotModel());
+    task.add(std::make_unique<mtc::stages::CurrentState>("current state"));
+    const auto add_move = [&](const std::string& name, const std::map<std::string, double>& joints,
+                              const std::string& group = "arm") {
+      auto stage = std::make_unique<mtc::stages::MoveTo>(name, either);
+      stage->setGroup(group);
+      stage->setGoal(joints);
+      task.add(std::move(stage));
+    };
+    // After a stop it can still hold something, which must not end up in the box uncounted.
+    // Closed fingers also rest on their limit: the swing can push them past it, and no plan
+    // can start from there.
+    add_move("open gripper", {{"joint_4", -0.2}, {"joint_5", 0.2}}, "gripper");
+    // After a stop the gripper can be down between the products
+    if (gripper.z() < kLowerRaisedZ) {
+      if (const auto raised = solvePositionIK(gripper.x(), gripper.y(), kLowerRaisedZ)) {
+        add_move("raise", *raised);
+      }
+    }
+    if (above_bin) {
+      add_move("move above bin", *above_bin);
+    }
+
+    bool moved = false;
+    try {
+      if (above_bin && task.plan(1)) {
+        Solution solution;
+        task.solutions().front()->toMsg(solution, &task.introspection());
+        moved = executeSolution(solution, [&] { return goal_handle->is_canceling(); });
+      }
+    } catch (const mtc::InitStageException& e) {
+      RCLCPP_ERROR_STREAM(get_logger(), "Clearing the view failed: " << e);
+    }
+    result->success = moved;
+    if (moved) {
+      goal_handle->succeed(result);
+    } else if (goal_handle->is_canceling()) {
+      goal_handle->canceled(result);
+    } else {
+      RCLCPP_WARN(get_logger(), "Could not move the arm out of the camera's view");
+      goal_handle->abort(result);
+    }
+  }
+
   // Same request as mtc::Task::execute(), which would wait forever if move_group crashed
   bool executeSolution(const moveit_task_constructor_msgs::msg::Solution& solution,
                        const std::function<bool()>& is_canceling)
@@ -1014,8 +1080,12 @@ private:
     if(!gripper_move_group_){
         gripper_move_group_ = std::make_shared<moveit::planning_interface::MoveGroupInterface>(shared_from_this(), "gripper");
     }
-    if (goal_handle->get_goal()->task_number == 3) {
-        executeDynamicPick(goal_handle);
+    if (goal_handle->get_goal()->task_number >= 3) {
+        if (goal_handle->get_goal()->task_number == 3) {
+          executeDynamicPick(goal_handle);
+        } else {
+          clearView(goal_handle);
+        }
         last_pick_end_ = std::chrono::steady_clock::now();
         --running_picks_;
         return;

@@ -276,11 +276,15 @@ ros2 launch arduinobot_moveit moveit.launch.py
 ```bash
 ros2 launch arduinobot_remote remote_interface.launch.py scene:=order
 ```
-Then `sort` packs everything on the table:
+Then type an order:
 ```bash
-ros2 topic pub --once /voice_command std_msgs/msg/String "{data: 'sort'}"
+ros2 topic pub --once /voice_command std_msgs/msg/String "{data: 'two coffee cans and a tea box'}"
 ```
-Asking for products by name doesn't work yet.
+`sort` or `pack everything` packs the whole table, and `stop` ends an order. The products are
+coffee cans, coffee jars, chocolate powder and tea boxes. The robot doesn't guess: if it
+doesn't understand a word, or a number is missing, it says so and picks nothing. If the table
+runs out of a product, it packs what is there and reports what is missing. Alexa can't take
+these orders yet.
 
 `product_detector` runs the network on the overhead camera and gets each product's name and
 the corners of its top. The depth camera adds the height, and together they give the
@@ -346,6 +350,7 @@ still counts as packed.
 | A fifth joint that turns the gripper | Without it, most picks failed once a product was turned 30 degrees |
 | Plan the whole pick before moving | An unreachable bin is found before the block is picked up |
 | Check every block pick and retry | A missed block is noticed instead of silently skipped |
+| Refuse an order with an unknown word | Leaving out a misheard product, or guessing, would pack the wrong box |
 | Train on pictures from Gazebo | The labels are free and exact |
 | Label the turned top of each product | The gripper needs its middle and its angle, not just a box around it |
 | Train at 640 pixels instead of 960 | The only failures came from the arm hiding products, which sharper pictures can't fix |

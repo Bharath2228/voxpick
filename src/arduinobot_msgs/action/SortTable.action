@@ -1,6 +1,6 @@
 # Goal
-string color  # red, blue, green or yellow; empty sorts every color
-int32 limit   # stop after this many blocks; 0 sorts all of them
+string color  # red, blue, green or yellow, or a product like tea_box; empty takes them all
+int32 limit   # stop once this many are picked; 0 picks all of them
 ---
 # Result
 int32 sorted

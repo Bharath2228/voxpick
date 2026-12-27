@@ -5,6 +5,7 @@ from rclpy.action import ActionClient
 from std_msgs.msg import String
 from action_msgs.msg import GoalStatus
 from arduinobot_msgs.action import SortTable
+from order_parser import ALL, parse_order, spoken
 
 
 class CommandInterpreter(Node):
@@ -13,6 +14,12 @@ class CommandInterpreter(Node):
 
         self.last_color = None
         self.current_goal = None  # the sort or pick being carried out
+        self.order = []           # (product, count) still to do
+        self.packed, self.missing = [], []
+
+        # Products are ordered by name and number, blocks are asked for by color
+        self.declare_parameter('takes_orders', False)
+        self.takes_orders = self.get_parameter('takes_orders').value
 
         self.create_subscription(String, '/voice_command', self.command_callback, 10)
         self.sort_client = ActionClient(self, SortTable, 'sort_table')
@@ -45,11 +52,21 @@ class CommandInterpreter(Node):
                 self.get_logger().info('Nothing to stop')
             else:
                 self.get_logger().info('Stopping')
+                self.order.clear()
                 self.current_goal.cancel_goal_async()
             return
 
         if self.current_goal is not None:
             self.get_logger().info('Busy, say "stop" first')
+            return
+
+        if self.takes_orders:
+            order, question = parse_order(text)
+            if order is None:
+                self.get_logger().info(f'{question} Nothing was picked.')
+                return
+            self.order, self.packed, self.missing = order, [], []
+            self.pack_next()
             return
 
         color = self.extract_target_color(text)
@@ -64,6 +81,40 @@ class CommandInterpreter(Node):
 
         self.last_color = color
         self.send_goal(color, limit=1)
+
+    def pack_next(self):
+        product, count = self.order.pop(0)
+        self.get_logger().info(f'Packing {spoken(product, count) if product else "everything"}')
+        self.send_goal(product, limit=count)
+
+    def on_packed(self, goal, status, result):
+        """Go on with the order, or report how it went."""
+        if goal.color == '':
+            self.packed.append(f'{result.sorted} products')
+            if result.skipped:
+                self.missing.append(f'{result.skipped} that could not be picked')
+        else:
+            if result.sorted:
+                self.packed.append(spoken(goal.color, result.sorted))
+            missing = result.skipped if goal.limit == ALL else goal.limit - result.sorted
+            if missing > 0:
+                self.missing.append(spoken(goal.color, missing))
+            elif not result.sorted:
+                self.missing.append(spoken(goal.color, ALL))
+        if status == GoalStatus.STATUS_SUCCEEDED and self.order:
+            self.pack_next()
+            return
+
+        packed = ', '.join(self.packed) or 'nothing'
+        if status == GoalStatus.STATUS_CANCELED:
+            message = f'Order stopped, packed {packed}'
+        elif status != GoalStatus.STATUS_SUCCEEDED:
+            message = f'Order failed, see sort_server for the reason. Packed {packed}'
+        elif self.missing:
+            message = f'Order not complete: packed {packed}; missing {", ".join(self.missing)}'
+        else:
+            message = f'Order complete: packed {packed}'
+        self.get_logger().info(message)
 
     def send_goal(self, color, limit):
         if not self.sort_client.server_is_ready():
@@ -86,6 +137,9 @@ class CommandInterpreter(Node):
         self.current_goal = None
         response = future.result()
         result = response.result
+        if self.takes_orders:
+            self.on_packed(goal, response.status, result)
+            return
         name = 'Pick' if goal.limit == 1 else 'Sort'
         counts = f'{result.sorted} sorted, {result.missed} missed picks, {result.skipped} skipped'
 

@@ -102,7 +102,7 @@ def generate_launch_description():
     command_interpreter_node = Node(
         package="arduinobot_remote",
         executable="command_interpreter.py",
-        parameters=[{"use_sim_time": is_sim}],
+        parameters=[ParameterFile(scene_params), {"use_sim_time": is_sim}],
     )
 
     return LaunchDescription([
