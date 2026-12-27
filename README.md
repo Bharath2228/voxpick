@@ -305,8 +305,7 @@ To order by voice, add an intent to the skill in the Alexa Developer Console (**
 
 Then say "pack two coffee cans and a tea box". Alexa says what the robot answers, for example
 "Packing 2 coffee cans and 1 tea box" or "I am still busy. Say stop first." She can't speak up
-when the order is finished; that is only in the terminal. So far this was tested with made-up
-Alexa requests, not with the real skill.
+when the order is finished; that is only in the terminal.
 
 `product_detector` runs the network on the overhead camera and gets each product's name and
 the corners of its top. The depth camera adds the height, and together they give the
