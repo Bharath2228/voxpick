@@ -290,22 +290,6 @@
 
     <link name="gripper_tcp"/>
 
-    <link name="rgb_camera">
-        <visual>
-            <origin rpy="-1.57 0 -1.57" xyz="0 0.13 0.13"/>
-            <geometry>
-                <mesh filename="package://arduinobot_description/meshes/pi_camera.STL" scale="0.01 0.01 0.01"/>
-            </geometry>
-            <material name="black"/>
-        </visual>
-        <collision>
-            <origin rpy="-1.57 0 0" xyz="-0.15 0.0 0.1"/>
-            <geometry>
-                <mesh filename="package://arduinobot_description/meshes/pi_camera.STL" scale="0.01 0.01 0.01"/>
-            </geometry>
-        </collision>
-    </link>
-
     <!-- Where top_camera's pictures are taken from: x right, y down, z into the picture -->
     <link name="top_camera_optical_frame"/>
 
@@ -411,12 +395,6 @@
         <parent link="claw_support"/>
         <child link="gripper_tcp"/>
         <origin xyz="-0.124 0.543 -0.108" rpy="0 0 0"/>
-    </joint>
-
-    <joint name ="rgb_camera_joint" type="fixed">
-        <parent link="base_link"/>
-        <child link = "rgb_camera"/>
-        <origin xyz="0 0.35 0.2" rpy="0 0 1.57"/>
     </joint>
 
     <joint name="top_camera_joint" type="fixed">

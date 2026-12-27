@@ -125,11 +125,6 @@ Visualization Manager:
           Show Axes: false
           Show Trail: false
           Value: true
-        rgb_camera:
-          Alpha: 1
-          Show Axes: false
-          Show Trail: false
-          Value: true
         top_camera:
           Alpha: 1
           Show Axes: false
@@ -170,8 +165,6 @@ Visualization Manager:
           Value: true
         horizontal_arm:
           Value: true
-        rgb_camera:
-          Value: true
         top_camera:
           Value: true
         world:
@@ -194,8 +187,6 @@ Visualization Manager:
                       {}
                     gripper_tcp:
                       {}
-            rgb_camera:
-              {}
             top_camera:
               {}
       Update Interval: 0
@@ -266,11 +257,6 @@ Visualization Manager:
             Show Axes: false
             Show Trail: false
           horizontal_arm:
-            Alpha: 1
-            Show Axes: false
-            Show Trail: false
-            Value: true
-          rgb_camera:
             Alpha: 1
             Show Axes: false
             Show Trail: false
@@ -365,11 +351,6 @@ Visualization Manager:
             Show Axes: false
             Show Trail: false
           horizontal_arm:
-            Alpha: 1
-            Show Axes: false
-            Show Trail: false
-            Value: true
-          rgb_camera:
             Alpha: 1
             Show Axes: false
             Show Trail: false
