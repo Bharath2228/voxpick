@@ -45,6 +45,27 @@ namespace mtc = moveit::task_constructor;
 
 namespace arduinobot_remote
 {
+// After a failed plan MTC can hand on an empty path, and MoveTo crashes reading its last point
+class SafePipelinePlanner : public mtc::solvers::PipelinePlanner
+{
+public:
+  using mtc::solvers::PipelinePlanner::PipelinePlanner;
+  using mtc::solvers::PipelinePlanner::plan;
+
+  Result plan(const planning_scene::PlanningSceneConstPtr& from,
+              const planning_scene::PlanningSceneConstPtr& to,
+              const moveit::core::JointModelGroup* group, double timeout,
+              robot_trajectory::RobotTrajectoryPtr& path,
+              const moveit_msgs::msg::Constraints& path_constraints) override
+  {
+    const auto result = mtc::solvers::PipelinePlanner::plan(from, to, group, timeout, path, path_constraints);
+    if (path && path->empty()) {
+      path.reset();
+    }
+    return result;
+  }
+};
+
 // Pick-and-place speed, as a fraction of the limits in joint_limits.yaml
 constexpr double kVelocityScale = 0.15;
 constexpr double kAccelerationScale = 0.3;
@@ -213,7 +234,7 @@ private:
     std::set<std::string> picks;
   };
   LastMiss last_miss_;
-  mtc::solvers::PipelinePlannerPtr pipeline_planner_;
+  std::shared_ptr<SafePipelinePlanner> pipeline_planner_;
 
   using ExecuteTaskSolution = moveit_task_constructor_msgs::action::ExecuteTaskSolution;
   rclcpp_action::Client<ExecuteTaskSolution>::SharedPtr execute_client_;
@@ -611,7 +632,7 @@ private:
     }
 
     if (!pipeline_planner_) {
-      pipeline_planner_ = std::make_shared<mtc::solvers::PipelinePlanner>(shared_from_this());
+      pipeline_planner_ = std::make_shared<SafePipelinePlanner>(shared_from_this());
     }
     auto joint_interpolation = std::make_shared<mtc::solvers::JointInterpolationPlanner>();
 
@@ -816,7 +837,7 @@ private:
     const auto above_bin = solvePositionIK(bin[0], bin[1], bin[2] + kAboveBinHeight);
 
     auto direct = std::make_shared<mtc::solvers::JointInterpolationPlanner>();
-    auto planner = std::make_shared<mtc::solvers::PipelinePlanner>(shared_from_this());
+    auto planner = std::make_shared<SafePipelinePlanner>(shared_from_this());
     for (const mtc::solvers::PlannerInterfacePtr& solver :
          {mtc::solvers::PlannerInterfacePtr(direct), mtc::solvers::PlannerInterfacePtr(planner)}) {
       solver->setMaxVelocityScalingFactor(kVelocityScale);
