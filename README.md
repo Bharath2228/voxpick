@@ -43,14 +43,14 @@ for "two coffee cans and a tea box" and have the robot pack them.
 
 | Package | Description |
 |---|---|
-| `arduinobot_bringup` | Top-level launch files that bring up the simulated robot. |
-| `arduinobot_description` | URDF/xacro robot description, meshes, Gazebo worlds, product models, overhead camera, and `ros2_control` hardware interface. |
-| `arduinobot_controller` | Launch files and configuration for spawning `ros2_control` controllers (joint state broadcaster, arm, gripper). |
-| `arduinobot_moveit` | MoveIt configuration for motion planning. |
-| `arduinobot_msgs` | Custom action/message definitions (e.g. `ArduinobotTask`, carrying the detected blocks' positions and colors for dynamic picks). |
-| `arduinobot_remote` | Remote control interfaces: the Alexa skill backend, the task action server (fixed poses + MoveIt Task Constructor pick and place), the Behavior Tree sort server, the text command interpreter, and a standalone `mtc_demo`. |
-| `arduinobot_vision` | Finds the colored blocks with the overhead camera (color + depth) and publishes their positions. Also makes the labeled training pictures of the products. |
-| `arduinobot_cpp_examples` | Example C++ nodes. |
+| `voxpick_bringup` | Top-level launch files that bring up the simulated robot. |
+| `voxpick_description` | URDF/xacro robot description, meshes, Gazebo worlds, product models, overhead camera, and `ros2_control` hardware interface. |
+| `voxpick_controller` | Launch files and configuration for spawning `ros2_control` controllers (joint state broadcaster, arm, gripper). |
+| `voxpick_moveit` | MoveIt configuration for motion planning. |
+| `voxpick_msgs` | Custom action/message definitions (e.g. `VoxpickTask`, carrying the detected blocks' positions and colors for dynamic picks). |
+| `voxpick_remote` | Remote control interfaces: the Alexa skill backend, the task action server (fixed poses + MoveIt Task Constructor pick and place), the Behavior Tree sort server, the text command interpreter, and a standalone `mtc_demo`. |
+| `voxpick_vision` | Finds the colored blocks with the overhead camera (color + depth) and publishes their positions. Also makes the labeled training pictures of the products. |
+| `voxpick_cpp_examples` | Example C++ nodes. |
 
 ## Prerequisites
 
@@ -60,7 +60,7 @@ for "two coffee cans and a tea box" and have the robot pack them.
 - MoveIt Task Constructor (installed by the `rosdep install` step below)
 - Python 3 with `pip`
 - `python3-opencv` and `cv_bridge` (usually already pulled in by `rosdep
-  install` below — needed by `arduinobot_vision` for color detection)
+  install` below — needed by `voxpick_vision` for color detection)
 - [ngrok](https://ngrok.com/) (only needed for the Alexa remote interface)
 - An Alexa developer account + skill configured in the [Alexa Developer Console](https://developer.amazon.com/alexa/console/ask) (only needed for the Alexa remote interface)
 
@@ -82,7 +82,7 @@ source install/setup.bash
 
 ### Alexa remote interface
 
-`arduinobot_remote` includes a Flask-based Alexa skill backend
+`voxpick_remote` includes a Flask-based Alexa skill backend
 (`alexa_interface.py`) that talks to the robot over a ROS 2 action client.
 It requires an Alexa skill ID, which is kept out of source control via a
 `.env` file, and a public HTTPS tunnel (ngrok) so Amazon's servers can reach
@@ -159,7 +159,7 @@ docker run -it \
 This drops you into a shell inside the container with ROS2 and the
 workspace already sourced (via `ros_entrypoint.sh`). From there:
 ```bash
-ros2 launch arduinobot_bringup simulated_robot.launch.py
+ros2 launch voxpick_bringup simulated_robot.launch.py
 ```
 
 **The Alexa node (`alexa_interface.py`) needs a `.env` file to start**,
@@ -186,8 +186,8 @@ The robot isn't limited to the 3 fixed poses anymore. There's a table with 28
 blocks on it (7 each of red, blue, green and yellow) and one bin per color
 beside the robot. The blocks are 8 to 16 cm tall, and four of them stand on top
 of another block. A camera watches the workspace from above,
-`arduinobot_vision`'s `color_detector` node finds the blocks, and
-`arduinobot_remote`'s `command_interpreter` node turns a plain-text (or
+`voxpick_vision`'s `color_detector` node finds the blocks, and
+`voxpick_remote`'s `command_interpreter` node turns a plain-text (or
 voice) command into an actual pick-and-place sequence.
 
 - **How it finds the blocks**: HSV color thresholding on the overhead camera
@@ -261,10 +261,10 @@ a `SortIntent` with an optional color. `AMAZON.StopIntent`,
 
 The next step is a robot that packs an order: it finds the right products and puts
 them in a cardboard box. `order_world.sdf` has the table, the box and four scanned
-products (credits in `src/arduinobot_description/models/CREDITS.md`). It needs the trained
+products (credits in `src/voxpick_description/models/CREDITS.md`). It needs the trained
 network (see below). Start everything with:
 ```bash
-ros2 launch arduinobot_bringup simulated_robot.launch.py scene:=order
+ros2 launch voxpick_bringup simulated_robot.launch.py scene:=order
 ```
 Then type an order:
 ```bash
@@ -304,7 +304,7 @@ moved away. The network runs in its own process, because PyTorch and ROS need di
 NumPy versions.
 
 Here the arm picks from above: it points the gripper straight down, turns towards the
-product at a safe height, and only then comes down. A pick (`ArduinobotTask`) can say in
+product at a safe height, and only then comes down. A pick (`VoxpickTask`) can say in
 `target_angle` which way to close the fingers, and the gripper turns to match. Pointing
 straight down it reaches about 1.5 m; for products farther away the gripper leans outward, only
 as much as needed.
@@ -316,7 +316,7 @@ a product's top, so the detector also learns how the product is turned. This sav
 100 labeled pictures in `datasets/products`, in the format YOLO reads for turned boxes
 (OBB):
 ```bash
-ros2 launch arduinobot_vision training_pictures.launch.py count:=100 seed:=1
+ros2 launch voxpick_vision training_pictures.launch.py count:=100 seed:=1
 ```
 Use another `seed` for other tables. About 15% of the pictures are kept apart for testing.
 
@@ -372,7 +372,7 @@ still counts as packed.
 into `task_server`. It always picks `red_block_1` from its starting position
 and drops it in the red bin. With the full stack running:
 ```bash
-ros2 launch arduinobot_remote mtc_demo.launch.py
+ros2 launch voxpick_remote mtc_demo.launch.py
 ```
 RViz's "Motion Planning Tasks" panel shows its stages, which helps when one of
 them fails to plan.
@@ -390,7 +390,7 @@ ngrok http 5000
 ```bash
 cd voxpick   # the root of this repo
 source install/setup.bash
-ros2 launch arduinobot_bringup simulated_robot.launch.py scene:=blocks
+ros2 launch voxpick_bringup simulated_robot.launch.py scene:=blocks
 ```
 `scene` picks the table and the matching robot settings:
 
@@ -436,14 +436,14 @@ Watch this terminal's output for a few seconds after launch:
 
 - **MoveIt execution fails with `Invalid Trajectory: start point deviates
   from current robot state more than 0.01`** — the `controller_manager`'s
-  `update_rate` in `arduinobot_controller/config/arduinobot_controller.yaml`
+  `update_rate` in `voxpick_controller/config/voxpick_controller.yaml`
   was too low (10 Hz). `/joint_states` wasn't being published often enough
   for MoveIt's execution-state check to keep up. Fixed by raising it to
   `update_rate: 100`.
 
 - **RViz warning: `planning_scene_monitor: Maybe failed to update robot
   state, time diff: <huge number>`** — the `rviz_node` in
-  `arduinobot_moveit/launch/moveit.launch.py` wasn't getting
+  `voxpick_moveit/launch/moveit.launch.py` wasn't getting
   `use_sim_time`, so its internal clock ran on wall time while Gazebo's
   `/clock` and `/joint_states` were stamped with sim time. Fixed by adding
   `{"use_sim_time": is_sim}` to the rviz node's parameters alongside

@@ -20,7 +20,7 @@ class LiveProbe(Node):
         self.scale_x = -135.0
         self.scale_y = -132.0
 
-        self.create_subscription(Image, '/arduinobot/top_camera/image', self.image_callback, 10)
+        self.create_subscription(Image, '/voxpick/top_camera/image', self.image_callback, 10)
         self.create_subscription(PointStamped, '/detected_objects/yellow', self.detection_callback, 10)
 
     def image_callback(self, msg):

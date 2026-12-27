@@ -10,7 +10,7 @@ class PixelProbe(Node):
     def __init__(self):
         super().__init__('pixel_probe')
         self.bridge = CvBridge()
-        self.create_subscription(Image, '/arduinobot/top_camera/image', self.callback, 10)
+        self.create_subscription(Image, '/voxpick/top_camera/image', self.callback, 10)
 
     def callback(self, msg):
         frame = self.bridge.imgmsg_to_cv2(msg, desired_encoding='bgr8')

@@ -1,0 +1,41 @@
+<?xml version="1.0"?>
+<robot xmlns:xacro="http://www.ros.org/wiki/xacro" name="voxpick">
+
+    <gazebo>
+        <xacro:if value="$(arg is_ignition)">
+            <plugin filename="ign_ros2_control-system" name="ign_ros2_control::IgnitionROS2ControlPlugin">
+                <parameters>$(find voxpick_controller)/config/voxpick_controller.yaml</parameters>
+            </plugin>
+        </xacro:if>
+        <xacro:unless value="$(arg is_ignition)">
+            <plugin filename="gz_ros2_control-system" name="gz_ros2_control::GazeboSimROS2ControlPlugin">
+                <parameters>$(find voxpick_controller)/config/voxpick_controller.yaml</parameters>
+            </plugin>
+        </xacro:unless>
+    </gazebo>
+
+    <gazebo reference="top_camera">
+        <!-- Publishes image, depth_image and camera_info under its topic -->
+        <sensor type="rgbd_camera" name="top_camera_sensor">
+            <always_on>true</always_on>
+            <visualize>true</visualize>
+            <update_rate>10</update_rate>
+            <topic>voxpick/top_camera</topic>
+            <gz_frame_id>top_camera_optical_frame</gz_frame_id>
+            <camera>
+                <!-- Just wide enough for the whole table -->
+                <horizontal_fov>1.2</horizontal_fov>
+                <image>
+                    <width>1280</width>
+                    <height>960</height>
+                    <format>R8G8B8</format>
+                </image>
+                <clip>
+                    <near>0.1</near>
+                    <far>10</far>
+                </clip>
+            </camera>
+        </sensor>
+    </gazebo>
+
+</robot>

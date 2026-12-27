@@ -1,4 +1,4 @@
-# .gitignore for arduinobot_ws
+# .gitignore for VoxPick
 # Ignore build artifacts and install/log folders created by colcon
 build/
 install/
