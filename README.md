@@ -89,20 +89,35 @@ What I'm most proud of:
 
 ## What I learned
 
-| Concept | What this project taught me |
-|---|---|
-| **ROS 2 nodes, topics and actions** | A pick takes seconds and can go wrong, so it is an action: it reports back and can be stopped |
-| **Depth camera (RGB-D)** | A normal picture shows where something is in the image; only the depth tells how far away and how high it is, so the arm can pick tall, short and stacked things |
-| **Coordinate frames (tf2)** | How a pixel and its depth become a point the arm can reach |
-| **Robot kinematics** | Three joints reach a point but can't choose the gripper's angle; that is why the arm now has five |
-| **Motion planning (MoveIt 2)** | A planner only avoids what it knows about: at first the arm went straight through the table |
-| **Task planning (MoveIt Task Constructor)** | Plan the whole pick before moving, so the arm never gets stuck holding something |
-| **Behavior trees** | "Look, pick, check, retry" stays readable, even with many things that can go wrong |
-| **Computer vision (OpenCV)** | Color is enough to tell simple blocks apart, but not real products |
-| **Deep learning (YOLO)** | Training with simulated pictures, turned boxes, and testing on pictures the network never saw |
-| **Simulation (Gazebo, URDF, ros2_control)** | Building the robot, its sensors and its controllers before any hardware exists |
-| **Voice interfaces (Alexa)** | Intents, slots, and connecting a cloud service to a robot |
-| **Testing** | Stopping the robot at random moments found crashes that normal runs never showed |
+**Robot control and planning**
+
+- **ROS 2:** I split the robot's software into nodes that communicate through topics, and used actions
+  for long tasks such as a pick, so they can report their result and be canceled at any time.
+- **Kinematics:** I saw how the number of joints limits a robot. With three joints the arm could reach a
+  position but not choose the gripper's angle, so I extended it to five.
+- **Motion planning with MoveIt 2:** I set up collision-free planning, with the table, the bins and the
+  neighboring objects as obstacles.
+- **MoveIt Task Constructor:** I describe a pick as a chain of stages, from approach to release, and plan
+  the whole chain before the arm moves.
+- **Behavior trees:** I built the decision logic from small steps (look, pick, check, retry), which makes
+  it easy to handle failures and to extend.
+
+**Perception**
+
+- **Depth camera and tf2:** I combine the color and depth images and transform the result into the
+  robot's coordinates, which gives the 3D position and height of every object.
+- **Computer vision with OpenCV:** I detect the colored blocks with color thresholds and contours.
+- **Deep learning with YOLO11:** I generated and labeled my own training pictures in simulation, trained a
+  detector for rotated objects, and measured it on pictures it had never seen.
+
+**Building a complete system**
+
+- **Simulation:** I modeled the arm in URDF, controlled it with `ros2_control`, and built the test scenes
+  in Gazebo.
+- **Voice control:** I created an Alexa skill with intents and slots and connected it to the robot
+  through a Flask web service.
+- **Testing:** Besides unit tests, I stopped the robot at random moments, which uncovered crashes that
+  normal runs never showed.
 
 ## Quick start
 
