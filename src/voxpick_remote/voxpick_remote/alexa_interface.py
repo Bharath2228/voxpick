@@ -27,7 +27,7 @@ ros_node = Node('alexa_interface')
 action_client = ActionClient(ros_node, VoxpickTask, "task_server")
 voice_command_pub = ros_node.create_publisher(String, '/voice_command', 10)
 
-# What the robot answers to an order
+# What the robot answers to a command
 answers = queue.Queue()
 ros_node.create_subscription(String, '/robot_says', lambda msg: answers.put(msg.data), 10)
 
@@ -40,6 +40,32 @@ def spin():
 
 
 threading.Thread(target=spin, daemon=True).start()
+
+ANSWER_TIME = 3.0  # Alexa itself gives up after 8 seconds
+NO_ANSWER = "The robot isn't answering. Is it running?"
+
+
+def tell_robot(text):
+    """Pass a command on and return the robot's answer."""
+    while not answers.empty():
+        answers.get()
+    voice_command_pub.publish(String(data=text))
+    try:
+        return answers.get(timeout=ANSWER_TIME)
+    except queue.Empty:
+        return NO_ANSWER
+
+
+def move_to_pose(task_number):
+    """Start a fixed move. Returns why the robot won't do it, or None if it does."""
+    if not action_client.server_is_ready():
+        return NO_ANSWER
+    answered = threading.Event()
+    future = action_client.send_goal_async(VoxpickTask.Goal(task_number=task_number))
+    future.add_done_callback(lambda _: answered.set())
+    if not answered.wait(ANSWER_TIME):
+        return NO_ANSWER
+    return None if future.result().accepted else "I am still busy. Say stop first."
 
 app = Flask(__name__)
 
@@ -67,15 +93,12 @@ class SleepIntentHandler(AbstractRequestHandler):
 
     def handle(self, handler_input):
         # type: (HandlerInput) -> Response
-        speech_text = "Ok, see you later"
+        problem = move_to_pose(2)
+        speech_text = problem or "Ok, see you later"
 
         handler_input.response_builder.speak(speech_text).set_card(
             SimpleCard("Sleep", speech_text)).set_should_end_session(
-            True)
-
-        goal = VoxpickTask.Goal()
-        goal.task_number = 2
-        action_client.send_goal_async(goal)
+            problem is None)
 
         return handler_input.response_builder.response
 
@@ -87,15 +110,11 @@ class WakeIntentHandler(AbstractRequestHandler):
 
     def handle(self, handler_input):
         # type: (HandlerInput) -> Response
-        speech_text = "Hi, I am ready"
+        speech_text = move_to_pose(0) or "Hi, I am ready"
 
         handler_input.response_builder.speak(speech_text).set_card(
             SimpleCard("Wake", speech_text)).set_should_end_session(
             False)
-
-        goal = VoxpickTask.Goal()
-        goal.task_number = 0
-        action_client.send_goal_async(goal)
 
         return handler_input.response_builder.response
 
@@ -113,16 +132,14 @@ class PickColorIntentHandler(AbstractRequestHandler):
         if color is None:
             speech_text = "Sorry, I didn't catch which color."
         else:
-            speech_text = f"Ok, picking up the {color} one"
-            msg = String()
-            msg.data = f"pick up the {color} one"
-            voice_command_pub.publish(msg)
+            speech_text = tell_robot(f"pick up the {color} one")
 
         handler_input.response_builder.speak(speech_text).set_card(
             SimpleCard("Pick Color", speech_text)).set_should_end_session(
             False)
 
         return handler_input.response_builder.response
+
 
 class SortIntentHandler(AbstractRequestHandler):
     def can_handle(self, handler_input):
@@ -134,20 +151,11 @@ class SortIntentHandler(AbstractRequestHandler):
         slots = handler_input.request_envelope.request.intent.slots
         color = slots["color"].value if "color" in slots and slots["color"].value else None
 
-        if color:
-            speech_text = f"Ok, sorting the {color} blocks now"
-            msg_text = f"sort out the {color} blocks"
-        else:
-            speech_text = "Ok, sorting the blocks now"
-            msg_text = "sort the blocks"
+        speech_text = tell_robot(f"sort out the {color} blocks" if color else "sort the blocks")
 
         handler_input.response_builder.speak(speech_text).set_card(
             SimpleCard("Sort", speech_text)).set_should_end_session(
             False)
-
-        msg = String()
-        msg.data = msg_text
-        voice_command_pub.publish(msg)
 
         return handler_input.response_builder.response
 
@@ -167,13 +175,7 @@ class OrderIntentHandler(AbstractRequestHandler):
         if not order:
             speech_text = "Sorry, I didn't catch your order."
         else:
-            while not answers.empty():
-                answers.get()
-            voice_command_pub.publish(String(data=order))
-            try:
-                speech_text = answers.get(timeout=3.0)  # Alexa itself gives up after 8 seconds
-            except queue.Empty:
-                speech_text = "The robot isn't answering. Is it running?"
+            speech_text = tell_robot(order)
 
         # Listens for a few more seconds, for a corrected order or "stop"
         handler_input.response_builder.speak(speech_text).set_card(

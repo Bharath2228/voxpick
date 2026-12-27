@@ -11,6 +11,7 @@
 #include <chrono>
 #include <memory>
 #include <string>
+#include <thread>
 
 template <typename T>
 T requireInput(const BT::TreeNode& tree_node, const std::string& port)
@@ -43,7 +44,8 @@ public:
     return {BT::InputPort<std::string>("color"), BT::InputPort<geometry_msgs::msg::Point>("position"),
             BT::InputPort<double>("angle", "see target_angle in VoxpickTask"),
             BT::InputPort<bool>("allow_contact", false, "see VoxpickTask"), BT::BidirectionalPort<bool>("blocked"),
-            BT::OutputPort<bool>("empty"), BT::OutputPort<bool>("dropped")};
+            BT::OutputPort<bool>("empty"), BT::OutputPort<bool>("dropped"),
+            BT::OutputPort<bool>("placed", "after a halt: the block ends up in the bin anyway")};
   }
 
   BT::NodeStatus onStart() override
@@ -79,8 +81,15 @@ public:
     if (goal_handle_ && outcome_ == BT::NodeStatus::RUNNING) {
       RCLCPP_WARN(node_->get_logger(), "%s: halted, canceling the pick", name().c_str());
       auto cancel = client_->async_cancel_goal(goal_handle_);
+      const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
       rclcpp::spin_until_future_complete(node_, cancel, std::chrono::seconds(3));
+      // The result tells if the block still ends up in the bin
+      while (outcome_ == BT::NodeStatus::RUNNING && std::chrono::steady_clock::now() < deadline) {
+        rclcpp::spin_some(node_);
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+      }
     }
+    (void)setOutput("placed", placed_);
   }
 
 protected:
@@ -107,6 +116,7 @@ private:
     blocked_ = false;
     empty_ = false;
     dropped_ = false;
+    placed_ = false;
     goal_handle_.reset();
     outcome_ = BT::NodeStatus::RUNNING;
 
@@ -123,6 +133,7 @@ private:
       blocked_ = result.result->blocked;
       empty_ = result.result->empty_gripper;
       dropped_ = result.result->dropped;
+      placed_ = result.result->success;
       outcome_ = ok || empty_ || dropped_ ? BT::NodeStatus::SUCCESS : BT::NodeStatus::FAILURE;
     };
     client_->async_send_goal(goal, options);
@@ -133,7 +144,7 @@ private:
   rclcpp_action::Client<Task>::SharedPtr client_;
   GoalHandle::SharedPtr goal_handle_;
   BT::NodeStatus outcome_ = BT::NodeStatus::IDLE;
-  bool blocked_ = false, empty_ = false, dropped_ = false;
+  bool blocked_ = false, empty_ = false, dropped_ = false, placed_ = false;
 };
 
 // Moves the arm out of the overhead camera's view

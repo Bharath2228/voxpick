@@ -47,7 +47,7 @@ static const char* kTreeXml = R"(
             <RetryUntilSuccessful num_attempts="3">
               <Sequence>
                 <PickAndPlace color="{color}" position="{target}" angle="{angle}" allow_contact="{allow_contact}"
-                              blocked="{blocked}" empty="{empty}" dropped="{dropped}"/>
+                              blocked="{blocked}" empty="{empty}" dropped="{dropped}" placed="{placed}"/>
                 <CheckBlockGone color="{color}" others="{others}" position="{target}" angle="{angle}" empty="{empty}"
                                 dropped="{dropped}"/>
               </Sequence>
@@ -507,7 +507,11 @@ public:
       return;
     }
     if (goal_handle_->is_canceling()) {
+      blackboard_->set("placed", false);
       tree_.haltTree();
+      if (blackboard_->get<bool>("placed")) {
+        ++*sorted_;
+      }
       finish("canceled", [this](auto result) { goal_handle_->canceled(result); });
       return;
     }

@@ -23,7 +23,7 @@ class CommandInterpreter(Node):
         self.declare_parameter('takes_orders', False)
         self.takes_orders = self.get_parameter('takes_orders').value
 
-        # Alexa reads the first answer to an order aloud
+        # Alexa reads the first answer to a command aloud
         self.answer_publisher = self.create_publisher(String, '/robot_says', 10)
         self.create_subscription(String, '/voice_command', self.command_callback, 10)
         self.sort_client = ActionClient(self, SortTable, 'sort_table')
@@ -86,15 +86,21 @@ class CommandInterpreter(Node):
 
         color = self.extract_target_color(text)
 
+        if not self.sort_client.server_is_ready():
+            self.say('The robot is not ready')
+            return
+
         if any(keyword in text for keyword in ['sort', 'clean up']):
+            self.say(f'Sorting the {color} blocks' if color else 'Sorting the blocks')
             self.send_goal(color, limit=0)
             return
 
         if color is None:
-            self.say('I can only pick blocks by color here')
+            self.say('I can only pick red, blue, green or yellow blocks')
             return
 
         self.last_color = color
+        self.say(f'Picking up the {color} one')
         self.send_goal(color, limit=1)
 
     def pack_next(self):

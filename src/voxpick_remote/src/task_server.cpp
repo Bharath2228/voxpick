@@ -256,6 +256,7 @@ private:
   std::vector<SeenBlock> seen_blocks_;
   std::string carried_color_;  // color being picked right now, empty when idle
   std::atomic<int> running_picks_{ 0 };
+  std::atomic<bool> stop_requested_{ false };
   std::atomic<std::chrono::steady_clock::time_point> last_pick_end_{ std::chrono::steady_clock::time_point{} };
 
   // Also true for a second after a pick, so nothing slips in between the picks of a sort
@@ -283,13 +284,13 @@ private:
       const std::shared_ptr<rclcpp_action::ServerGoalHandle<voxpick_msgs::action::VoxpickTask>> goal_handle)
   {
     RCLCPP_INFO(get_logger(), "Received request to cancel goal");
+    stop_requested_ = goal_handle->get_goal()->task_number >= 3;
     if(arm_move_group_){
         arm_move_group_->stop();
     }
     if(gripper_move_group_){
         gripper_move_group_->stop();
     }
-    (void)goal_handle;
     return rclcpp_action::CancelResponse::ACCEPT;
   }
 
@@ -804,6 +805,16 @@ private:
     return !state || std::abs(state->getVariablePosition("joint_4")) > kFingersHolding;
   }
 
+  bool isAboveBin(const std::vector<double>& bin)
+  {
+    const auto state = arm_move_group_->getCurrentState();
+    if (!state) {
+      return false;
+    }
+    const Eigen::Vector3d gripper = state->getGlobalLinkTransform("gripper_tcp").translation();
+    return std::hypot(gripper.x() - bin[0], gripper.y() - bin[1]) < kInsideBin;
+  }
+
   // Carries the block to the bin and lets go. Sets dropped if it slipped out before the bin:
   // the fingers then close, while a normal release only opens them further.
   bool place(const Solution& solution, const std::vector<double>& bin, const std::function<bool()>& is_canceling,
@@ -812,15 +823,9 @@ private:
     bool empty = false;
     return executeSolution(solution, [&] {
       if (!empty && !isHoldingBlock()) {
-        const auto state = arm_move_group_->getCurrentState();
-        if (!state) {
-          return is_canceling();
-        }
         empty = true;
-        const Eigen::Vector3d gripper = state->getGlobalLinkTransform("gripper_tcp").translation();
-        dropped = std::hypot(gripper.x() - bin[0], gripper.y() - bin[1]) > kInsideBin;
-        RCLCPP_WARN(get_logger(), "Lost the block at (%.2f, %.2f)%s", gripper.x(), gripper.y(),
-                    dropped ? "" : ", above the bin");
+        dropped = !isAboveBin(bin);
+        RCLCPP_WARN(get_logger(), "Lost the block %s", dropped ? "on the way to the bin" : "above the bin");
       }
       return is_canceling();
     });
@@ -914,6 +919,28 @@ private:
     }
   }
 
+  // Right after a stop the arm still swings a little, and a plan from there would be refused
+  void waitUntilStill()
+  {
+    const auto joints = [&] {
+      std::vector<double> positions;
+      if (const auto state = arm_move_group_->getCurrentState()) {
+        state->copyJointGroupPositions("arm", positions);
+      }
+      return positions;
+    };
+    auto before = joints();
+    for (int still = 0, i = 0; still < 3 && i < 40; ++i) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(50));
+      const auto now = joints();
+      const bool same = now.size() == before.size() &&
+                        std::equal(now.begin(), now.end(), before.begin(),
+                                   [](double a, double b) { return std::abs(a - b) < 0.001; });
+      still = same ? still + 1 : 0;
+      before = now;
+    }
+  }
+
   // After a stop the gripper can be down between the products
   void addRaise(std::vector<Step>& steps)
   {
@@ -929,6 +956,7 @@ private:
   // Raises the arm and waits above a bin, so the camera sees the whole table
   void clearView(const std::shared_ptr<TaskGoalHandle> goal_handle)
   {
+    waitUntilStill();
     // After a stop it can still hold something, which must not end up in the box uncounted.
     // Closed fingers also rest on their limit: the swing can push them past it, and no plan
     // can start from there.
@@ -950,6 +978,7 @@ private:
       return std::map<std::string, double>{{"joint_1", joint_1}, {"joint_2", joint_2}, {"joint_3", joint_3},
                                            {"wrist_joint", 0.0}, {"gripper_roll_joint", 0.0}};
     };
+    waitUntilStill();
     std::vector<Step> steps;
     // Let go of anything held, and move closed fingers off their limit. After sleep they are
     // a little open already, and there the table is too close to open them further.
@@ -1006,8 +1035,12 @@ private:
     bool cancel_sent = false;
     const auto forward_cancel = [&] {
       if (is_canceling() && !cancel_sent) {
-        execute_client_->async_cancel_goal(execution);
         cancel_sent = true;
+        try {
+          execute_client_->async_cancel_goal(execution);
+        } catch (const rclcpp_action::exceptions::UnknownGoalHandleError&) {
+          // It ended just now: cancelCallback has already stopped the arm
+        }
       }
     };
     if (!waitForMoveGroup(result_future, forward_cancel)) {
@@ -1156,9 +1189,15 @@ private:
       stepAside(is_canceling);
     }
     // After a drop the arm still goes on to the bin, where it doesn't hide the table
+    const bool carried = executed;
     bool dropped = false;
     executed = executed && place(to_bin, drop_pose_it->second, is_canceling, dropped) && !dropped;
     result->dropped = dropped;
+    // Stopped above the bin: it falls in there at the next move, if it hasn't already
+    if (!executed && carried && !dropped && isAboveBin(drop_pose_it->second)) {
+      RCLCPP_INFO(get_logger(), "Stopped above the bin, so the block counts");
+      executed = true;
+    }
     if (executed) {
       last_miss_ = LastMiss{};
       ++dropped_[drop_pose_it->second];
@@ -1175,7 +1214,11 @@ private:
     }
 
     result->success = true;
-    goal_handle->succeed(result);
+    if (goal_handle->is_canceling()) {
+      goal_handle->canceled(result);
+    } else {
+      goal_handle->succeed(result);
+    }
   }
 
   void execute(const std::shared_ptr<rclcpp_action::ServerGoalHandle<voxpick_msgs::action::VoxpickTask>> goal_handle)
@@ -1189,13 +1232,23 @@ private:
     if(!gripper_move_group_){
         gripper_move_group_ = std::make_shared<moveit::planning_interface::MoveGroupInterface>(shared_from_this(), "gripper");
     }
+    if (!arm_move_group_->getCurrentState()) {
+      RCLCPP_ERROR(get_logger(), "The joints don't report where they are, is the robot fully started?");
+      if (goal_handle->get_goal()->task_number >= 3) {
+        --running_picks_;
+      }
+      goal_handle->abort(std::make_shared<voxpick_msgs::action::VoxpickTask::Result>());
+      return;
+    }
     if (goal_handle->get_goal()->task_number >= 3) {
         if (goal_handle->get_goal()->task_number == 3) {
           executeDynamicPick(goal_handle);
         } else {
           clearView(goal_handle);
         }
-        last_pick_end_ = std::chrono::steady_clock::now();
+        const bool stopped = stop_requested_.exchange(false);
+        // After a stop no other pick follows, so there is nothing to protect
+        last_pick_end_ = stopped ? std::chrono::steady_clock::time_point{} : std::chrono::steady_clock::now();
         --running_picks_;
         return;
     }

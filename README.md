@@ -247,7 +247,8 @@ Sort the whole table, or just one color:
 ros2 topic pub --once /voice_command std_msgs/msg/String "{data: 'sort'}"
 ros2 topic pub --once /voice_command std_msgs/msg/String "{data: 'sort out the red blocks'}"
 ```
-Stop a pick or a sort (if the arm is holding a block, it drops it at the next pick):
+Stop a pick or a sort (if the arm is holding a block, it drops it at the next move; above the
+bin it still counts as sorted):
 ```bash
 ros2 topic pub --once /voice_command std_msgs/msg/String "{data: 'stop'}"
 ```
