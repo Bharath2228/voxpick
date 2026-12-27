@@ -60,26 +60,6 @@ class LaunchRequestHandler(AbstractRequestHandler):
         return handler_input.response_builder.response
 
 
-class PickIntentHandler(AbstractRequestHandler):
-    def can_handle(self, handler_input):
-        # type: (HandlerInput) -> bool
-        return is_intent_name("PickIntent")(handler_input)
-
-    def handle(self, handler_input):
-        # type: (HandlerInput) -> Response
-        speech_text = "Ok, I'm moving"
-
-        handler_input.response_builder.speak(speech_text).set_card(
-            SimpleCard("Pick", speech_text)).set_should_end_session(
-            False)
-
-        goal = VoxpickTask.Goal()
-        goal.task_number = 1
-        action_client.send_goal_async(goal)
-
-        return handler_input.response_builder.response
-
-
 class SleepIntentHandler(AbstractRequestHandler):
     def can_handle(self, handler_input):
         # type: (HandlerInput) -> bool
@@ -239,7 +219,6 @@ class AllExceptionHandler(AbstractExceptionHandler):
 
 skill_builder = SkillBuilder()
 skill_builder.add_request_handler(LaunchRequestHandler())
-skill_builder.add_request_handler(PickIntentHandler())
 skill_builder.add_request_handler(SleepIntentHandler())
 skill_builder.add_request_handler(WakeIntentHandler())
 skill_builder.add_request_handler(PickColorIntentHandler())

@@ -48,7 +48,7 @@ for "two coffee cans and a tea box" and have the robot pack them.
 | `voxpick_controller` | Launch files and configuration for spawning `ros2_control` controllers (joint state broadcaster, arm, gripper). |
 | `voxpick_moveit` | MoveIt configuration for motion planning. |
 | `voxpick_msgs` | Custom action/message definitions (e.g. `VoxpickTask`, carrying the detected blocks' positions and colors for dynamic picks). |
-| `voxpick_remote` | Remote control interfaces: the Alexa skill backend, the task action server (fixed poses + MoveIt Task Constructor pick and place), the Behavior Tree sort server, the text command interpreter, and a standalone `mtc_demo`. |
+| `voxpick_remote` | Remote control interfaces: the Alexa skill backend, the task action server (wake, sleep + MoveIt Task Constructor pick and place), the Behavior Tree sort server, the text command interpreter, and a standalone `mtc_demo`. |
 | `voxpick_vision` | Finds the colored blocks with the overhead camera (color + depth) and publishes their positions. Also makes the labeled training pictures of the products. |
 | `voxpick_cpp_examples` | Example C++ nodes. |
 
@@ -182,7 +182,7 @@ own.
 
 ## Vision-grounded pick & place
 
-The robot isn't limited to the 3 fixed poses anymore. There's a table with 28
+The robot isn't limited to fixed poses anymore. There's a table with 28
 blocks on it (7 each of red, blue, green and yellow) and one bin per color
 beside the robot. The blocks are 8 to 16 cm tall, and four of them stand on top
 of another block. A camera watches the workspace from above,

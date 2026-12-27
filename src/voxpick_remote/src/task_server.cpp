@@ -74,6 +74,7 @@ constexpr double kAccelerationScale = 0.3;
 // stops them at 0.088
 constexpr double kFingersClosed = 0.02;
 constexpr double kFingersHolding = 0.035;
+const std::map<std::string, double> kGripperOpen = {{"joint_4", -0.2}, {"joint_5", 0.2}};
 // Let go this close (m) to the middle of a bin, it still lands inside
 constexpr double kInsideBin = 0.17;
 // After a missed pick, turn this far (rad) aside so the camera can see the block
@@ -127,6 +128,7 @@ constexpr double kGraspHeight = 0.04;
 constexpr double kMinGraspAboveTable = 0.14;
 // gripper_tcp height in base_link when crossing the table with a block
 constexpr double kRaisedZ = 1.25;
+constexpr double kTableFront = 0.4;     // both tables begin behind this y
 constexpr double kLowerRaisedZ = 1.15;  // for blocks too far away to raise that high
 // With allow_contact, still plan around blocks that stick out this far above the target,
 // because the gripper would come down on them
@@ -223,7 +225,6 @@ private:
   rclcpp_action::Server<voxpick_msgs::action::VoxpickTask>::SharedPtr action_server_;
   std::shared_ptr<moveit::planning_interface::MoveGroupInterface> arm_move_group_, gripper_move_group_;
   moveit::planning_interface::PlanningSceneInterface planning_scene_interface_;
-  std::vector<double> arm_joint_goal_, gripper_joint_goal_;
   std::map<std::string, std::vector<double>> drop_zone_poses_;
   double table_top_;
   bool pick_from_above_;
@@ -633,14 +634,12 @@ private:
       return false;
     }
 
-    if (!pipeline_planner_) {
-      pipeline_planner_ = std::make_shared<SafePipelinePlanner>(shared_from_this());
-    }
+    const auto pipeline_planner = pipelinePlanner();
     auto joint_interpolation = std::make_shared<mtc::solvers::JointInterpolationPlanner>();
 
     for (const mtc::solvers::PlannerInterfacePtr& solver :
          {mtc::solvers::PlannerInterfacePtr(joint_interpolation),
-          mtc::solvers::PlannerInterfacePtr(pipeline_planner_)}) {
+          mtc::solvers::PlannerInterfacePtr(pipeline_planner)}) {
       solver->setMaxVelocityScalingFactor(kVelocityScale);
       solver->setMaxAccelerationScalingFactor(kAccelerationScale);
     }
@@ -648,11 +647,10 @@ private:
     if (std::hypot(last_miss_.x - x, last_miss_.y - y) > kSameBlockRadius) {
       last_miss_ = {x, y, {}};
     }
-    const std::map<std::string, double> gripper_open = {{"joint_4", -0.2}, {"joint_5", 0.2}};
     // The planner's paths can wander, so use the direct one if nothing is in the way
     auto free_motion = std::make_shared<mtc::solvers::MultiPlanner>();
     free_motion->push_back(joint_interpolation);
-    free_motion->push_back(pipeline_planner_);
+    free_motion->push_back(pipeline_planner);
     const std::map<std::string, double> gripper_closed = {{"joint_4", -kFingersClosed}, {"joint_5", kFingersClosed}};
 
     auto move_to = [](const std::string& name, const mtc::solvers::PlannerInterfacePtr& solver,
@@ -721,11 +719,11 @@ private:
     }
 
     task.add(std::make_unique<mtc::stages::CurrentState>("current state"));
-    task.add(move_to("open gripper", joint_interpolation, "gripper", gripper_open));
+    task.add(move_to("open gripper", joint_interpolation, "gripper", kGripperOpen));
     task.add(std::move(picks));
     task.add(move_to("move above bin", free_motion, "arm", *above_bin_joints));
     task.add(move_to("lower to release", free_motion, "arm", *release_joints));
-    task.add(move_to("release block", joint_interpolation, "gripper", gripper_open));
+    task.add(move_to("release block", joint_interpolation, "gripper", kGripperOpen));
     // Wait above the bin: at home the arm would hide part of the table from the camera
     task.add(move_to("rise above bin", free_motion, "arm", *above_bin_joints));
     return true;
@@ -853,17 +851,29 @@ private:
     executeSolution(solution, is_canceling);
   }
 
-  // Raises the arm and waits above a bin, so the camera sees the whole table
-  void clearView(const std::shared_ptr<rclcpp_action::ServerGoalHandle<voxpick_msgs::action::VoxpickTask>> goal_handle)
+  // Only ever one: deleting a second one takes OMPL's log output with it, and the next plan
+  // crashes
+  std::shared_ptr<SafePipelinePlanner> pipelinePlanner()
   {
-    auto result = std::make_shared<voxpick_msgs::action::VoxpickTask::Result>();
-    const auto now = arm_move_group_->getCurrentState();
-    const Eigen::Vector3d gripper = now->getGlobalLinkTransform("gripper_tcp").translation();
-    const auto& bin = drop_zone_poses_.begin()->second;
-    const auto above_bin = solvePositionIK(bin[0], bin[1], bin[2] + kAboveBinHeight);
+    if (!pipeline_planner_) {
+      pipeline_planner_ = std::make_shared<SafePipelinePlanner>(shared_from_this());
+    }
+    return pipeline_planner_;
+  }
 
+  using TaskGoalHandle = rclcpp_action::ServerGoalHandle<voxpick_msgs::action::VoxpickTask>;
+  struct Step
+  {
+    std::string name, group;
+    std::map<std::string, double> joints;
+  };
+
+  // Plans all steps before the first one starts, and answers the goal
+  void moveThrough(const std::string& name, const std::vector<Step>& steps,
+                   const std::shared_ptr<TaskGoalHandle> goal_handle)
+  {
     auto direct = std::make_shared<mtc::solvers::JointInterpolationPlanner>();
-    auto planner = std::make_shared<SafePipelinePlanner>(shared_from_this());
+    const auto planner = pipelinePlanner();
     for (const mtc::solvers::PlannerInterfacePtr& solver :
          {mtc::solvers::PlannerInterfacePtr(direct), mtc::solvers::PlannerInterfacePtr(planner)}) {
       solver->setMaxVelocityScalingFactor(kVelocityScale);
@@ -874,48 +884,94 @@ private:
     either->push_back(planner);
 
     mtc::Task task;
-    task.stages()->setName("clear the view");
+    task.stages()->setName(name);
     task.setRobotModel(arm_move_group_->getRobotModel());
     task.add(std::make_unique<mtc::stages::CurrentState>("current state"));
-    const auto add_move = [&](const std::string& name, const std::map<std::string, double>& joints,
-                              const std::string& group = "arm") {
-      auto stage = std::make_unique<mtc::stages::MoveTo>(name, either);
-      stage->setGroup(group);
-      stage->setGoal(joints);
+    for (const auto& step : steps) {
+      auto stage = std::make_unique<mtc::stages::MoveTo>(step.name, either);
+      stage->setGroup(step.group);
+      stage->setGoal(step.joints);
       task.add(std::move(stage));
-    };
-    // After a stop it can still hold something, which must not end up in the box uncounted.
-    // Closed fingers also rest on their limit: the swing can push them past it, and no plan
-    // can start from there.
-    add_move("open gripper", {{"joint_4", -0.2}, {"joint_5", 0.2}}, "gripper");
-    // After a stop the gripper can be down between the products
-    if (gripper.z() < kLowerRaisedZ) {
-      if (const auto raised = solvePositionIK(gripper.x(), gripper.y(), kLowerRaisedZ)) {
-        add_move("raise", *raised);
-      }
-    }
-    if (above_bin) {
-      add_move("move above bin", *above_bin);
     }
 
-    bool moved = false;
+    auto result = std::make_shared<voxpick_msgs::action::VoxpickTask::Result>();
     try {
-      if (above_bin && task.plan(1)) {
+      if (!steps.empty() && execute_client_->wait_for_action_server(std::chrono::seconds(2)) && task.plan(1)) {
         Solution solution;
         task.solutions().front()->toMsg(solution, &task.introspection());
-        moved = executeSolution(solution, [&] { return goal_handle->is_canceling(); });
+        result->success = executeSolution(solution, [&] { return goal_handle->is_canceling(); });
       }
     } catch (const mtc::InitStageException& e) {
-      RCLCPP_ERROR_STREAM(get_logger(), "Clearing the view failed: " << e);
+      RCLCPP_ERROR_STREAM(get_logger(), name << " failed: " << e);
     }
-    result->success = moved;
-    if (moved) {
+    if (result->success) {
       goal_handle->succeed(result);
     } else if (goal_handle->is_canceling()) {
       goal_handle->canceled(result);
     } else {
-      RCLCPP_WARN(get_logger(), "Could not move the arm out of the camera's view");
+      RCLCPP_WARN(get_logger(), "Could not finish the move: %s", name.c_str());
       goal_handle->abort(result);
+    }
+  }
+
+  // After a stop the gripper can be down between the products
+  void addRaise(std::vector<Step>& steps)
+  {
+    const auto now = arm_move_group_->getCurrentState();
+    const Eigen::Vector3d gripper = now->getGlobalLinkTransform("gripper_tcp").translation();
+    if (gripper.z() < kLowerRaisedZ && gripper.y() > kTableFront) {
+      if (const auto raised = solvePositionIK(gripper.x(), gripper.y(), kLowerRaisedZ)) {
+        steps.push_back({"raise", "arm", *raised});
+      }
+    }
+  }
+
+  // Raises the arm and waits above a bin, so the camera sees the whole table
+  void clearView(const std::shared_ptr<TaskGoalHandle> goal_handle)
+  {
+    // After a stop it can still hold something, which must not end up in the box uncounted.
+    // Closed fingers also rest on their limit: the swing can push them past it, and no plan
+    // can start from there.
+    std::vector<Step> steps = {{"open gripper", "gripper", kGripperOpen}};
+    addRaise(steps);
+    const auto& bin = drop_zone_poses_.begin()->second;
+    if (const auto above_bin = solvePositionIK(bin[0], bin[1], bin[2] + kAboveBinHeight)) {
+      steps.push_back({"move above bin", "arm", *above_bin});
+    } else {
+      steps.clear();
+    }
+    moveThrough("clear the view", steps, goal_handle);
+  }
+
+  // Alexa's wake (0) and sleep (2)
+  void moveToFixedPose(const std::shared_ptr<TaskGoalHandle> goal_handle)
+  {
+    const auto arm = [](double joint_1, double joint_2, double joint_3) {
+      return std::map<std::string, double>{{"joint_1", joint_1}, {"joint_2", joint_2}, {"joint_3", joint_3},
+                                           {"wrist_joint", 0.0}, {"gripper_roll_joint", 0.0}};
+    };
+    std::vector<Step> steps;
+    // Let go of anything held, and move closed fingers off their limit. After sleep they are
+    // a little open already, and there the table is too close to open them further.
+    const double finger = std::abs(gripper_move_group_->getCurrentState()->getVariablePosition("joint_4"));
+    if (finger > kFingersHolding || finger < kFingersClosed / 2) {
+      steps.push_back({"open gripper", "gripper", kGripperOpen});
+    }
+    addRaise(steps);
+    switch (goal_handle->get_goal()->task_number) {
+      case 0:
+        steps.push_back({"home", "arm", arm(0.0, 0.0, 0.0)});
+        steps.push_back({"open wide", "gripper", {{"joint_4", -0.7}, {"joint_5", 0.7}}});
+        moveThrough("wake", steps, goal_handle);
+        return;
+      case 2:
+        steps.push_back({"close gripper", "gripper", {{"joint_4", -kFingersClosed}, {"joint_5", kFingersClosed}}});
+        steps.push_back({"turn aside", "arm", arm(-1.57, 0.0, 0.0)});  // clear of the table first
+        steps.push_back({"lie down", "arm", arm(-1.57, 0.0, -0.9)});
+        moveThrough("sleep", steps, goal_handle);
+        return;
+      default:
+        moveThrough("unknown task number", {}, goal_handle);
     }
   }
 
@@ -1144,48 +1200,7 @@ private:
         return;
     }
 
-    auto result = std::make_shared<voxpick_msgs::action::VoxpickTask::Result>();
-
-    if(goal_handle->get_goal()->task_number == 0){
-        arm_joint_goal_= {0.0, 0.0, 0.0, 0.0};
-        gripper_joint_goal_= {-0.7, 0.7};
-    }else if (goal_handle->get_goal()->task_number == 1){
-        arm_joint_goal_ = {-1.14, -0.6, -0.07, 0.0};
-        gripper_joint_goal_ = {0.0, 0.0};
-    } else if(goal_handle->get_goal()->task_number == 2){
-        arm_joint_goal_ = {-1.57, -0.0, -0.9, 0.0};
-        gripper_joint_goal_ = {0.0, 0.0};
-    } else {
-        RCLCPP_ERROR(get_logger(), "Invalide Task Number");
-        return;
-    }
-
-    arm_move_group_->setStartState(*arm_move_group_->getCurrentState());
-    gripper_move_group_->setStartState(*gripper_move_group_->getCurrentState());
-
-    bool arm_within_bounds = arm_move_group_->setJointValueTarget(arm_joint_goal_);
-    bool gripper_within_bounds = gripper_move_group_->setJointValueTarget(gripper_joint_goal_);
-    
-    if(!arm_within_bounds && !gripper_within_bounds){
-        RCLCPP_ERROR(get_logger(), "Target position out of boundaries");
-        return;
-    }
-
-    moveit::planning_interface::MoveGroupInterface::Plan arm_plan, gripper_plan;
-    bool arm_plan_sucess = (arm_move_group_->plan(arm_plan) == moveit::core::MoveItErrorCode::SUCCESS);
-    bool gripper_plan_sucess = (gripper_move_group_->plan(gripper_plan) == moveit::core::MoveItErrorCode::SUCCESS);
-
-    if(arm_plan_sucess && gripper_plan_sucess){
-        arm_move_group_->move();
-        gripper_move_group_->move();
-    } else {
-        RCLCPP_ERROR(get_logger(),"One or more planner failed");
-        return;
-    }
-
-    result->success = true;
-    goal_handle->succeed(result);
-
+    moveToFixedPose(goal_handle);
   }
 };
 }  // namespace voxpick_remote
