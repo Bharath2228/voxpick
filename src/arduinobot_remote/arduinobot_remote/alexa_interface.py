@@ -13,16 +13,33 @@ from arduinobot_msgs.action import ArduinobotTask
 from std_msgs.msg import String
 import rclpy
 from rclpy.node import Node
+import queue
 import threading
 from rclpy.action import ActionClient
 
 load_dotenv()
 ALEXA_SKILL_ID = os.environ["ALEXA_SKILL_ID"]
 
-threading.Thread(target=lambda: rclpy.init()).start()
+init_thread = threading.Thread(target=lambda: rclpy.init())
+init_thread.start()
+init_thread.join()
 ros_node = Node('alexa_interface')
 action_client = ActionClient(ros_node, ArduinobotTask, "task_server")
 voice_command_pub = ros_node.create_publisher(String, '/voice_command', 10)
+
+# What the robot answers to an order
+answers = queue.Queue()
+ros_node.create_subscription(String, '/robot_says', lambda msg: answers.put(msg.data), 10)
+
+
+def spin():
+    try:
+        rclpy.spin(ros_node)
+    except rclpy.executors.ExternalShutdownException:
+        pass
+
+
+threading.Thread(target=spin, daemon=True).start()
 
 app = Flask(__name__)
 
@@ -39,10 +56,6 @@ class LaunchRequestHandler(AbstractRequestHandler):
         handler_input.response_builder.speak(speech_text).set_card(
             SimpleCard("Online", speech_text)).set_should_end_session(
             False)
-
-        goal = ArduinobotTask.Goal()
-        goal.task_number = 0
-        action_client.send_goal_async(goal)
 
         return handler_input.response_builder.response
 
@@ -159,6 +172,35 @@ class SortIntentHandler(AbstractRequestHandler):
         return handler_input.response_builder.response
 
 
+class OrderIntentHandler(AbstractRequestHandler):
+    """Passes on an order like "two coffee cans and a tea box" and says the robot's answer."""
+
+    def can_handle(self, handler_input):
+        # type: (HandlerInput) -> bool
+        return is_intent_name("OrderIntent")(handler_input)
+
+    def handle(self, handler_input):
+        # type: (HandlerInput) -> Response
+        slots = handler_input.request_envelope.request.intent.slots or {}
+        order = slots["order"].value if "order" in slots else None
+
+        if not order:
+            speech_text = "Sorry, I didn't catch your order."
+        else:
+            while not answers.empty():
+                answers.get()
+            voice_command_pub.publish(String(data=order))
+            try:
+                speech_text = answers.get(timeout=3.0)  # Alexa itself gives up after 8 seconds
+            except queue.Empty:
+                speech_text = "The robot isn't answering. Is it running?"
+
+        # Listens for a few more seconds, for a corrected order or "stop"
+        handler_input.response_builder.speak(speech_text).set_card(
+            SimpleCard("Order", speech_text)).ask("You can give an order, or say stop.")
+        return handler_input.response_builder.response
+
+
 class StopIntentHandler(AbstractRequestHandler):
     def can_handle(self, handler_input):
         # type: (HandlerInput) -> bool
@@ -203,6 +245,7 @@ skill_builder.add_request_handler(WakeIntentHandler())
 skill_builder.add_request_handler(PickColorIntentHandler())
 skill_builder.add_exception_handler(AllExceptionHandler())
 skill_builder.add_request_handler(SortIntentHandler())
+skill_builder.add_request_handler(OrderIntentHandler())
 skill_builder.add_request_handler(StopIntentHandler())
 
 skill_adapter = SkillAdapter(

@@ -13,7 +13,9 @@ class CommandInterpreter(Node):
         super().__init__('command_interpreter')
 
         self.last_color = None
-        self.current_goal = None  # the sort or pick being carried out
+        self.busy = False         # from the command until the last pick is done
+        self.stopping = False
+        self.current_goal = None  # the sort or pick being carried out, once it is accepted
         self.order = []           # (product, count) still to do
         self.packed, self.missing = [], []
 
@@ -21,8 +23,14 @@ class CommandInterpreter(Node):
         self.declare_parameter('takes_orders', False)
         self.takes_orders = self.get_parameter('takes_orders').value
 
+        # Alexa reads the first answer to an order aloud
+        self.answer_publisher = self.create_publisher(String, '/robot_says', 10)
         self.create_subscription(String, '/voice_command', self.command_callback, 10)
         self.sort_client = ActionClient(self, SortTable, 'sort_table')
+
+    def say(self, text):
+        self.get_logger().info(text)
+        self.answer_publisher.publish(String(data=text))
 
     def extract_target_color(self, text):
         text = text.lower()
@@ -48,23 +56,30 @@ class CommandInterpreter(Node):
         text = msg.data.lower()
 
         if 'stop' in text.split():
-            if self.current_goal is None:
-                self.get_logger().info('Nothing to stop')
+            if not self.busy:
+                self.say('Nothing to stop')
             else:
-                self.get_logger().info('Stopping')
+                self.say('Stopping')
                 self.order.clear()
-                self.current_goal.cancel_goal_async()
+                self.stopping = True
+                if self.current_goal is not None:
+                    self.current_goal.cancel_goal_async()
             return
 
-        if self.current_goal is not None:
-            self.get_logger().info('Busy, say "stop" first')
+        if self.busy:
+            self.say('I am still busy. Say stop first.')
             return
 
         if self.takes_orders:
             order, question = parse_order(text)
             if order is None:
-                self.get_logger().info(f'{question} Nothing was picked.')
+                self.say(f'{question} Nothing was picked.')
                 return
+            if not self.sort_client.server_is_ready():
+                self.say('The robot is not ready')
+                return
+            self.say('Packing ' + ' and '.join(
+                spoken(product, count) if product else 'everything' for product, count in order))
             self.order, self.packed, self.missing = order, [], []
             self.pack_next()
             return
@@ -76,7 +91,7 @@ class CommandInterpreter(Node):
             return
 
         if color is None:
-            self.get_logger().info('No known color found in command')
+            self.say('I can only pick blocks by color here')
             return
 
         self.last_color = color
@@ -84,7 +99,6 @@ class CommandInterpreter(Node):
 
     def pack_next(self):
         product, count = self.order.pop(0)
-        self.get_logger().info(f'Packing {spoken(product, count) if product else "everything"}')
         self.send_goal(product, limit=count)
 
     def on_packed(self, goal, status, result):
@@ -114,12 +128,13 @@ class CommandInterpreter(Node):
             message = f'Order not complete: packed {packed}; missing {", ".join(self.missing)}'
         else:
             message = f'Order complete: packed {packed}'
-        self.get_logger().info(message)
+        self.say(message)
 
     def send_goal(self, color, limit):
         if not self.sort_client.server_is_ready():
             self.get_logger().info('sort_server is not running')
             return
+        self.busy, self.stopping = True, False
         goal = SortTable.Goal(color=color or '', limit=limit)
         self.sort_client.send_goal_async(goal).add_done_callback(
             lambda future: self.on_goal_sent(future, goal))
@@ -127,14 +142,18 @@ class CommandInterpreter(Node):
     def on_goal_sent(self, future, goal):
         goal_handle = future.result()
         if not goal_handle.accepted:
+            self.busy = False
             self.get_logger().info('Rejected, see sort_server for the reason')
             return
         self.current_goal = goal_handle
+        if self.stopping:  # it came before the goal was accepted
+            goal_handle.cancel_goal_async()
         goal_handle.get_result_async().add_done_callback(
             lambda future: self.on_done(future, goal))
 
     def on_done(self, future, goal):
         self.current_goal = None
+        self.busy = False
         response = future.result()
         result = response.result
         if self.takes_orders:

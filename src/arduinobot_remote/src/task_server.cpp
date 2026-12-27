@@ -227,6 +227,7 @@ private:
     std::chrono::steady_clock::time_point time;
   };
   std::vector<rclcpp::Subscription<geometry_msgs::msg::PoseStamped>::SharedPtr> detection_subs_;
+  std::mutex moving_mutex_;
   std::mutex seen_blocks_mutex_;
   std::vector<SeenBlock> seen_blocks_;
   std::string carried_color_;  // color being picked right now, empty when idle
@@ -1073,6 +1074,8 @@ private:
 
   void execute(const std::shared_ptr<rclcpp_action::ServerGoalHandle<arduinobot_msgs::action::ArduinobotTask>> goal_handle)
   {
+    // One move at a time: a pick can arrive while the arm is still on its way to a fixed pose
+    std::lock_guard<std::mutex> lock(moving_mutex_);
     RCLCPP_INFO(get_logger(), "Executing goal");
     if(!arm_move_group_){
         arm_move_group_ = std::make_shared<moveit::planning_interface::MoveGroupInterface>(shared_from_this(), "arm");

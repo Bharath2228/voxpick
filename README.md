@@ -283,8 +283,30 @@ ros2 topic pub --once /voice_command std_msgs/msg/String "{data: 'two coffee can
 `sort` or `pack everything` packs the whole table, and `stop` ends an order. The products are
 coffee cans, coffee jars, chocolate powder and tea boxes. The robot doesn't guess: if it
 doesn't understand a word, or a number is missing, it says so and picks nothing. If the table
-runs out of a product, it packs what is there and reports what is missing. Alexa can't take
-these orders yet.
+runs out of a product, it packs what is there and reports what is missing.
+
+To order by voice, add an intent to the skill in the Alexa Developer Console (**Build** tab):
+
+1. Under **Intents**, add a custom intent named `OrderIntent`.
+2. Add a slot named `order` with the type `AMAZON.SearchQuery`, which passes on free speech.
+3. Add these sample utterances (**Bulk Edit** takes them all at once), then save and build:
+   ```
+   pack {order}
+   please pack {order}
+   pack me {order}
+   can you pack {order}
+   i want {order}
+   i need {order}
+   i would like {order}
+   get me {order}
+   bring me {order}
+   order {order}
+   ```
+
+Then say "pack two coffee cans and a tea box". Alexa says what the robot answers, for example
+"Packing 2 coffee cans and 1 tea box" or "I am still busy. Say stop first." She can't speak up
+when the order is finished; that is only in the terminal. So far this was tested with made-up
+Alexa requests, not with the real skill.
 
 `product_detector` runs the network on the overhead camera and gets each product's name and
 the corners of its top. The depth camera adds the height, and together they give the
