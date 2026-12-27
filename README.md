@@ -262,19 +262,9 @@ a `SortIntent` with an optional color. `AMAZON.StopIntent`,
 The next step is a robot that packs an order: it finds the right products and puts
 them in a cardboard box. `order_world.sdf` has the table, the box and four scanned
 products (credits in `src/arduinobot_description/models/CREDITS.md`). It needs the trained
-network (see below) and has no single launch command yet, so start each part in its own
-terminal, in the workspace folder:
+network (see below). Start everything with:
 ```bash
-ros2 launch arduinobot_description gazebo.launch.py world:=order_world.sdf
-```
-```bash
-ros2 launch arduinobot_controller controller.launch.py
-```
-```bash
-ros2 launch arduinobot_moveit moveit.launch.py
-```
-```bash
-ros2 launch arduinobot_remote remote_interface.launch.py scene:=order
+ros2 launch arduinobot_bringup simulated_robot.launch.py scene:=order
 ```
 Then type an order:
 ```bash
@@ -400,11 +390,20 @@ ngrok http 5000
 ```bash
 cd voxpick   # the root of this repo
 source install/setup.bash
-ros2 launch arduinobot_bringup simulated_robot.launch.py
+ros2 launch arduinobot_bringup simulated_robot.launch.py scene:=blocks
 ```
+`scene` picks the table and the matching robot settings:
+
+| Scene | On the table |
+|---|---|
+| `blocks` (default) | 28 colored blocks, different heights, some stacked |
+| `blocks_small` | 16 colored blocks |
+| `order` | 12 standing products and the order box (needs the trained network) |
+| `order_mixed` | the same, with products turned any way and some lying down |
+
 This brings up Gazebo/Ignition with the robot (overhead camera, table, and blocks
 included in the world), the `ros2_control` controllers, MoveIt + RViz, and
-the remote interface — task server, Alexa Flask backend, color detector, and
+the remote interface — task server, Alexa Flask backend, color or product detector, and
 command interpreter — all in one launch. Nothing extra to run by hand.
 
 Watch this terminal's output for a few seconds after launch:
