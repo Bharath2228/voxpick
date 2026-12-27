@@ -58,3 +58,6 @@ ROADMAP.md
 # Training pictures and trained networks
 datasets/
 runs/
+
+# Raw recordings and scripts for the demo videos
+demo/
