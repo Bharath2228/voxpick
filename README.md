@@ -11,7 +11,11 @@ takes orders by voice (Alexa) or text. Built with ROS 2, Gazebo and MoveIt 2.
 
 ## The story: from colored blocks to products
 
-**It started with colored blocks.** You say "sort the blocks", and the arm clears a table of 28 blocks
+**It started with a course.** I built a simple 3-joint arm by following Antonio Brandi's course
+"Robotics and ROS 2 - Learn by Doing! Manipulators". It could only move between stored positions. When
+the course ended, I kept going on my own.
+
+**The first real job was colored blocks.** You say "sort the blocks", and the arm clears a table of 28 blocks
 into four bins, one for each color. A depth camera above the table shows the color, the place and the
 height of every block, so the arm can even take stacks apart from the top. After every pick it looks
 again, and if it missed a block, it tries again.
